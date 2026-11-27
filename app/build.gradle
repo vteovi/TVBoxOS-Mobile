@@ -14,8 +14,8 @@ android {
         applicationId 'com.github.tvbox.osc.mobile'
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 404
-        versionName '2.36.14'
+        versionCode 405
+        versionName '2.37.0'
         multiDexEnabled true
         //设置room的Schema的位置
         javaCompileOptions {

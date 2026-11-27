@@ -247,6 +247,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                         dismissLoadingDialog()
                         try {
                             val json = JsonParser.parseString(response.body()).asJsonObject
+                            // 仓名: 多仓/多线路常在外层带 name, 拿来给源名加前缀, 免得不同仓的同名源分不清
+                            val storeName = parseStoreName(json, name)
                             // 多线路?
                             val urls = json["urls"]
                             // 多仓?
@@ -265,7 +267,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                                         val name = obj["name"].asString.trim { it <= ' ' }
                                             .replace("<|>|《|》|-".toRegex(), "")
                                         val url = obj["url"].asString.trim { it <= ' ' }
-                                        addSub2List(name, url, false)
+                                        addSub2List(decorateSourceName(storeName, name), url, false)
                                     }
                                 }
                             } else if (storeHouse != null && storeHouse.isJsonArray) { // 多仓
@@ -286,14 +288,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                                         .asCustom(
                                             ChooseSourceDialog(
                                                 this@SubscriptionActivity,
-                                                mSources
-                                            ) { position: Int, _: String? ->
-                                                // 再根据多线路格式获取配置,如果仓内是正常多线路模式,name没用,直接使用线路的命名
-                                                addSubscription(
-                                                    mSources[position].sourceName,
-                                                    mSources[position].sourceUrl,
-                                                    checked
-                                                )
+                                                mSources,
+                                                storeName
+                                            ) { selected ->
+                                                // 多选导入: 仓内的源如果本身还是多线路, addSubscription 会再展开一层
+                                                importSources(selected, storeName, checked)
                                             })
                                         .show()
                                 }
@@ -328,6 +327,57 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
      * @param url
      * @param checkNewest
      */
+    /**
+     * 批量导入多仓里勾选的源。
+     * 订阅名加上仓名前缀, 否则不同仓都有"默认线路"时列表里会出现两个同名项。
+     */
+    private fun importSources(sources: List<Source>, storeName: String, checkNewest: Boolean) {
+        if (sources.isEmpty()) return
+        var added = 0
+        var skipped = 0
+        for (source in sources) {
+            val targetUrl = source.sourceUrl?.trim().orEmpty()
+            if (targetUrl.isEmpty() || hasDuplicateSubscription(targetUrl)) {
+                skipped++
+                continue
+            }
+            addSubscription(decorateSourceName(storeName, source.sourceName.orEmpty()), targetUrl, checkNewest)
+            added++
+        }
+        if (added == 0) {
+            ToastUtils.showLong("选中的源都已存在，没有新增")
+        } else if (skipped > 0) {
+            ToastUtils.showLong("已导入 $added 个源，跳过 $skipped 个重复项")
+        } else {
+            ToastUtils.showShort("已导入 $added 个源")
+        }
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+    }
+
+    /** 取仓库名: 优先用 JSON 外层 name, 其次用用户输入的订阅名 */
+    private fun parseStoreName(json: JsonObject, fallback: String): String {
+        val fromJson = try {
+            val node = json.get("name")
+            if (node != null && node.isJsonPrimitive && node.asJsonPrimitive.isString) node.asString.trim() else ""
+        } catch (th: Throwable) {
+            ""
+        }
+        if (fromJson.isNotEmpty() && !fromJson.startsWith("http", true)) return fromJson
+        val fb = fallback.trim()
+        // 用户手输的订阅名常见是地址或"订阅: 3"这类占位名, 不适合当前缀
+        if (fb.isEmpty() || fb.startsWith("http", true) || fb.startsWith("订阅")) return ""
+        return fb
+    }
+
+    /** 源名加仓名前缀; 仓名是地址/过长/已经包含在源名里时保持原样 */
+    private fun decorateSourceName(storeName: String, sourceName: String): String {
+        val prefix = storeName.trim()
+        if (prefix.isEmpty() || prefix.length > 14 || prefix.startsWith("http", true)) return sourceName
+        if (sourceName.isEmpty()) return prefix
+        if (sourceName.startsWith(prefix)) return sourceName
+        return "$prefix·$sourceName"
+    }
+
     private fun addSub2List(name: String, url: String, checkNewest: Boolean): Boolean {
         val normalizedUrl = url.trim()
         if (normalizedUrl.isEmpty() || hasDuplicateSubscription(normalizedUrl)) {
