@@ -460,6 +460,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         if (isFinishing || isDestroyed) return
         if (index >= list.size) {
             dismissCheckLoading()
+            reorderByCheckResult()
             showCheckResultDialog()
             return
         }
@@ -540,6 +541,23 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         }
     }
 
+    /**
+     * 检测完把可用订阅排到前面，异常项沉到末尾；本地/未检测的排在两者之间。
+     * 组内保持原有顺序（稳定排序），置顶与当前选中的优先级仍由 SubscriptionAdapter 保证。
+     */
+    private fun reorderByCheckResult() {
+        if (checkResults.isEmpty()) return
+        val status = HashMap<String, Int>()
+        for (result in checkResults) {
+            status[subscriptionKey(result.url)] = if (result.ok) 0 else 2
+        }
+        val reordered = mSubscriptions.sortedBy { status[subscriptionKey(it.url)] ?: 1 }
+        mSubscriptions.clear()
+        mSubscriptions.addAll(reordered)
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+        Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
+    }
+
     private fun showCheckResultDialog() {
         if (isFinishing || isDestroyed) return
         val total = checkResults.size
@@ -560,7 +578,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                     append("\n× ").append(item.name).append("\n     ").append(item.reason)
                 }
             }
-            append("\n\n（长按文字可选中复制）")
+            if (badList.isNotEmpty()) {
+                append("\n\n可用订阅已排到列表前面，异常项沉到末尾。")
+            }
+            append("\n（长按文字可选中复制）")
         }
         val dialog = android.app.AlertDialog.Builder(this)
             .setTitle("订阅检测结果")
