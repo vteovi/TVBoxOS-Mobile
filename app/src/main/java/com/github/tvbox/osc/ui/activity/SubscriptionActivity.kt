@@ -40,6 +40,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
 
     companion object {
         private const val CLEANUP_SUBSCRIPTIONS_TAG = "cleanup_subscriptions"
+        private const val CHECK_SUBSCRIPTIONS_TAG = "check_subscriptions"
         private const val REQUEST_OPEN_SUBSCRIPTION_FILE = 9001
     }
 
@@ -50,6 +51,16 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
     private val mSources: MutableList<Source> = ArrayList()
     private var destinationAfterFinish: Int? = null
     private var pendingLocalChecked = false
+    private val checkResults = ArrayList<SubscriptionCheckResult>()
+    private var checkLoading: com.lxj.xpopup.impl.LoadingPopupView? = null
+    private var checkStartTime = 0L
+
+    private data class SubscriptionCheckResult(
+        val name: String,
+        val url: String,
+        val ok: Boolean,
+        val reason: String
+    )
 
     override fun init() {
 
@@ -69,6 +80,9 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         }
         mBinding.ivCleanupSubscriptions.setOnClickListener {
             confirmSubscriptionCleanup()
+        }
+        mBinding.ivCheckSubscriptions.setOnClickListener {
+            confirmSubscriptionCheck()
         }
 
         mBinding.titleBar.rightView.setOnClickListener {//添加订阅
@@ -398,6 +412,169 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         return true
     }
 
+    /** 标题栏「检测订阅」：逐个请求远程订阅，看配置还能不能正常拿到 */
+    private fun confirmSubscriptionCheck() {
+        val remoteCount = mSubscriptions.count { isRemoteSubscription(it.url) }
+        if (remoteCount == 0) {
+            ToastUtils.showLong("没有可检测的远程订阅")
+            return
+        }
+        XPopup.Builder(this)
+            .asConfirm(
+                "检测订阅",
+                "将逐个请求 $remoteCount 个远程订阅，检查能否正常获取配置。检测期间请保持网络畅通。"
+            ) {
+                startSubscriptionCheck()
+            }
+            .show()
+    }
+
+    private fun startSubscriptionCheck() {
+        checkResults.clear()
+        checkStartTime = System.currentTimeMillis()
+        val remote = mSubscriptions.filter { isRemoteSubscription(it.url) }
+        showCheckLoading(1, remote.size)
+        checkSubscriptionAt(remote, 0)
+    }
+
+    private fun showCheckLoading(index: Int, total: Int) {
+        val text = "正在检测 $index/$total…"
+        if (checkLoading == null) {
+            checkLoading = XPopup.Builder(this)
+                .isLightNavigationBar(true)
+                .hasShadowBg(false)
+                .asLoading(text)
+            checkLoading?.show()
+        } else {
+            checkLoading?.setTitle(text)
+        }
+    }
+
+    private fun dismissCheckLoading() {
+        checkLoading?.dismiss()
+        checkLoading = null
+    }
+
+    private fun checkSubscriptionAt(list: List<Subscription>, index: Int) {
+        // 检测是串行回调, 中途退出页面后回调还会回来, 不能再去碰已销毁的 View
+        if (isFinishing || isDestroyed) return
+        if (index >= list.size) {
+            dismissCheckLoading()
+            showCheckResultDialog()
+            return
+        }
+        showCheckLoading(index + 1, list.size)
+        val subscription = list[index]
+        OkGo.get<String>(subscription.url)
+            .tag(CHECK_SUBSCRIPTIONS_TAG)
+            // 单条 8 秒超时: 默认超时太长, 连着几个挂掉的订阅会让整个检测卡几分钟
+            .client(com.github.catvod.net.OkHttp.client(8000))
+            .execute(object : AbsCallback<String?>() {
+                override fun convertResponse(response: okhttp3.Response): String {
+                    return response.body()?.string() ?: ""
+                }
+
+                override fun onSuccess(response: Response<String?>) {
+                    checkResults.add(judgeSubscription(subscription, response.body()))
+                    checkSubscriptionAt(list, index + 1)
+                }
+
+                override fun onError(response: Response<String?>) {
+                    super.onError(response)
+                    val code = response.code()
+                    val reason = when {
+                        code > 0 -> "HTTP $code"
+                        response.exception is java.net.SocketTimeoutException -> "连接超时"
+                        else -> "连接失败"
+                    }
+                    checkResults.add(
+                        SubscriptionCheckResult(displayName(subscription), subscription.url, false, reason)
+                    )
+                    checkSubscriptionAt(list, index + 1)
+                }
+            })
+    }
+
+    /** 判断返回内容是不是一份能用的配置 */
+    private fun judgeSubscription(subscription: Subscription, body: String?): SubscriptionCheckResult {
+        val name = displayName(subscription)
+        val url = subscription.url
+        if (body.isNullOrBlank()) {
+            return SubscriptionCheckResult(name, url, false, "内容为空")
+        }
+        return try {
+            val json = JsonParser.parseString(body)
+            if (!json.isJsonObject) {
+                return SubscriptionCheckResult(name, url, false, "格式异常（不是 JSON 对象）")
+            }
+            val obj = json.asJsonObject
+            val spiderNode = obj.get("spider")
+            val hasSpider = spiderNode != null && !spiderNode.isJsonNull
+            val siteCount = (obj.get("sites")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
+            val lineCount = (obj.get("urls")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
+            val storeCount = (obj.get("storeHouse")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
+            val liveCount = (obj.get("lives")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
+            if (siteCount == 0 && !hasSpider && lineCount == 0 && storeCount == 0 && liveCount == 0) {
+                return SubscriptionCheckResult(name, url, false, "内容异常（缺少 sites/spider 等配置）")
+            }
+            val detail = when {
+                siteCount > 0 -> "可用（$siteCount 个源）"
+                lineCount > 0 -> "可用（$lineCount 条线路）"
+                storeCount > 0 -> "可用（$storeCount 个仓库）"
+                liveCount > 0 -> "可用（$liveCount 个直播源）"
+                else -> "可用"
+            }
+            SubscriptionCheckResult(name, url, true, detail)
+        } catch (th: Throwable) {
+            SubscriptionCheckResult(name, url, false, "格式异常（JSON 解析失败）")
+        }
+    }
+
+    private fun displayName(subscription: Subscription): String {
+        val name = subscription.name?.trim().orEmpty()
+        if (name.isNotEmpty()) return name
+        return try {
+            Uri.parse(subscription.url).host ?: subscription.url.orEmpty()
+        } catch (th: Throwable) {
+            subscription.url.orEmpty()
+        }
+    }
+
+    private fun showCheckResultDialog() {
+        if (isFinishing || isDestroyed) return
+        val total = checkResults.size
+        val okCount = checkResults.count { it.ok }
+        val badList = checkResults.filter { !it.ok }
+        val localCount = mSubscriptions.size - total
+        val seconds = ((System.currentTimeMillis() - checkStartTime) / 1000).coerceAtLeast(0)
+        val text = buildString {
+            append("检测 $total 个远程订阅")
+            if (localCount > 0) append("，另有 $localCount 个本地订阅未检测")
+            append("\n可用 $okCount 个，异常 ${badList.size} 个")
+            if (seconds > 0) append("（耗时 ${seconds}s）")
+            if (badList.isEmpty()) {
+                append("\n\n全部订阅可用。")
+            } else {
+                append("\n\n异常订阅：")
+                for (item in badList) {
+                    append("\n× ").append(item.name).append("\n     ").append(item.reason)
+                }
+            }
+            append("\n\n（长按文字可选中复制）")
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("订阅检测结果")
+            .setMessage(text)
+            .setPositiveButton("复制结果") { _: android.content.DialogInterface, _: Int ->
+                ClipboardUtils.copyText(text)
+                ToastUtils.showShort("已复制检测结果")
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+        dialog.show()
+        dialog.findViewById<android.widget.TextView>(android.R.id.message)?.setTextIsSelectable(true)
+    }
+
     private fun confirmSubscriptionCleanup() {
         XPopup.Builder(this)
             .asConfirm(
@@ -612,5 +789,6 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
+        OkGo.getInstance().cancelTag(CHECK_SUBSCRIPTIONS_TAG)
     }
 }
