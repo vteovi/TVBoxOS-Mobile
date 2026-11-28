@@ -4,6 +4,8 @@ import android.os.Handler;
 import android.os.Looper;
 
 import com.github.tvbox.osc.bean.Subscription;
+import com.github.tvbox.osc.util.HawkConfig;
+import com.orhanobut.hawk.Hawk;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -47,6 +49,15 @@ public class SubscriptionChecker {
         void onCheckFinished();
     }
 
+    /** 持久化用的精简结构：Hawk 走 Gson，字段需要可读写 */
+    public static class Record {
+        public String name;
+        public String url;
+        public int state;
+        public boolean ok;
+        public String detail;
+    }
+
     public static class Item {
         public final String name;
         public final String url;
@@ -59,6 +70,11 @@ public class SubscriptionChecker {
             this.url = url;
         }
     }
+
+    /** 显式用 Gson + TypeToken 读写：Hawk 的泛型反序列化会把 List 元素变成 LinkedTreeMap */
+    private static final com.google.gson.reflect.TypeToken<List<Record>> RECORD_LIST_TOKEN =
+            new com.google.gson.reflect.TypeToken<List<Record>>() {
+            };
 
     private static final SubscriptionChecker INSTANCE = new SubscriptionChecker();
 
@@ -80,8 +96,121 @@ public class SubscriptionChecker {
     /** 整轮完成但结果还没被页面消费（后台完成时用，回到页面再弹结果并重排） */
     private boolean resultPending;
     private Runnable timeoutTask;
+    private boolean restored;
+    /** 上一次完成的检测时间（用于列表里显示「上次检测 11-28 17:02」） */
+    private long savedAt;
 
     private SubscriptionChecker() {
+    }
+
+    /**
+     * 恢复上一次的检测结果（进程重启后打开订阅页也能看到）。
+     * 幂等；正在检测或已有本轮结果时不覆盖。
+     */
+    public void restore() {
+        if (restored) return;
+        restored = true;
+        if (running || !items.isEmpty()) return;
+        try {
+            String json = Hawk.get(HawkConfig.SUBSCRIPTIONS_CHECK, "");
+            if (json != null && !json.trim().isEmpty()) {
+                List<Record> saved = new com.google.gson.Gson().fromJson(json, RECORD_LIST_TOKEN.getType());
+                if (saved != null) {
+                    for (Record record : saved) {
+                        if (record == null || record.url == null || record.url.trim().isEmpty()) continue;
+                        if (items.containsKey(record.url)) continue;
+                        Item item = new Item(record.name, record.url);
+                        item.ok = record.ok;
+                        item.state = record.state == STATE_OK ? STATE_OK : STATE_FAIL;
+                        item.detail = record.detail == null ? "" : record.detail;
+                        items.put(record.url, item);
+                        queue.add(record.url);
+                    }
+                }
+            }
+            String meta = Hawk.get(HawkConfig.SUBSCRIPTIONS_CHECK_TIME, "");
+            if (meta != null && meta.contains(",")) {
+                String[] parts = meta.split(",");
+                savedAt = parseLong(parts[0]);
+                costMs = parseLong(parts.length > 1 ? parts[1] : "0");
+            }
+        } catch (Throwable ignored) {
+            // 旧数据格式不对就当没有，别让页面起不来
+        }
+    }
+
+    /** 把本轮（或清除后的剩余）结果写盘，下次打开订阅页直接可见 */
+    private void persist() {
+        List<Record> records = new ArrayList<>();
+        for (String url : queue) {
+            Item item = items.get(url);
+            if (item == null) continue;
+            if (item.state != STATE_OK && item.state != STATE_FAIL) continue;
+            Record record = new Record();
+            record.name = item.name;
+            record.url = item.url;
+            record.state = item.state;
+            record.ok = item.ok;
+            record.detail = item.detail;
+            records.add(record);
+        }
+        try {
+            com.google.gson.Gson gson = new com.google.gson.Gson();
+            Hawk.put(HawkConfig.SUBSCRIPTIONS_CHECK, gson.toJson(records, RECORD_LIST_TOKEN.getType()));
+            Hawk.put(HawkConfig.SUBSCRIPTIONS_CHECK_TIME, savedAt + "," + costMs);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 删掉指定订阅的检测记录（「清除不可用源」之后调用）。
+     * 会同步更新持久化数据，否则下次打开又把已删除的源显示回来。
+     */
+    public void removeResults(List<String> urls) {
+        if (urls == null || urls.isEmpty()) return;
+        for (String url : urls) {
+            items.remove(url);
+            queue.remove(url);
+            if (cursor > 0) cursor = Math.min(cursor, queue.size());
+        }
+        savedAt = System.currentTimeMillis();
+        persist();
+        notifyChanged();
+    }
+
+    /**
+     * 只保留仍在订阅列表里的记录。
+     * 用户删掉订阅后，旧结果里还会留着这一项，导致状态条的「可用/不可用」数量对不上。
+     */
+    public void retainResults(List<String> validUrls) {
+        if (running) return;
+        if (validUrls == null) return;
+        java.util.Set<String> keep = new java.util.HashSet<>(validUrls);
+        boolean changed = false;
+        for (String url : new ArrayList<>(queue)) {
+            if (!keep.contains(url)) {
+                items.remove(url);
+                queue.remove(url);
+                changed = true;
+            }
+        }
+        if (changed) {
+            persist();
+            notifyChanged();
+        }
+    }
+
+    /** 上一次检测的完成时间，0 表示没有记录 */
+    public long getSavedAt() {
+        return savedAt;
+    }
+
+    private static long parseLong(String text) {
+        try {
+            return Long.parseLong(text.trim());
+        } catch (Throwable th) {
+            return 0L;
+        }
     }
 
     public void addListener(Listener listener) {
@@ -217,8 +346,12 @@ public class SubscriptionChecker {
         if (currentRound != round) return;
         running = false;
         cancelTimeout();
-        costMs = Math.max(0, System.currentTimeMillis() - startTime);
+        long now = System.currentTimeMillis();
+        costMs = Math.max(0, now - startTime);
+        savedAt = now;
         resultPending = true;
+        // 完成后立刻落盘：下次打开订阅页仍然能看到这一轮结果
+        persist();
         notifyChanged();
         notifyFinished();
     }

@@ -11,6 +11,10 @@ public class HawkConfig {
     public static final String EPG_URL = "epg_url";
     public static final String SHOW_PREVIEW = "show_preview";
     public static final String SUBSCRIPTIONS = "api_history";
+    /** 上一次订阅检测结果（JSON 字符串，元素含 url/state/ok/detail） */
+    public static final String SUBSCRIPTIONS_CHECK = "api_check_result";
+    /** 上一次订阅检测的完成时间与耗时，格式 "完成时间,耗时" */
+    public static final String SUBSCRIPTIONS_CHECK_TIME = "api_check_time";
     public static final String LIVE_HISTORY = "live_history";
     public static final String EPG_HISTORY = "epg_history";
     public static final String HOME_API = "home_api";

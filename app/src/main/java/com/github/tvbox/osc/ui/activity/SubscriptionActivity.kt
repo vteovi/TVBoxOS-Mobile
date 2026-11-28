@@ -77,7 +77,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             confirmSubscriptionCheck()
         }
         mBinding.tvCheckStop.setOnClickListener {
-            stopSubscriptionCheck()
+            if (checker.isRunning) stopSubscriptionCheck() else confirmRemoveUnavailable()
         }
         mBinding.llCheckStatus.setOnClickListener {
             if (checker.isRunning) {
@@ -129,6 +129,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 XPopup.Builder(this@SubscriptionActivity)
                     .asConfirm("删除订阅", "确定删除订阅吗？") {
                         mSubscriptions.removeAt(position)
+                        // 同步清掉它的检测记录，别让状态条上的数量对不上
+                        subscription.url?.let { checker.removeResults(listOf(it)) }
                         //删除/选择只刷新,不触发重新排序
                         mSubscriptionAdapter.notifyDataSetChanged()
                     }.show()
@@ -463,6 +465,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         val total = checker.total
         val done = checker.doneCount
         if (checker.isRunning) {
+            mBinding.tvCheckStop.text = "停止"
             mBinding.tvCheckStop.visibility = View.VISIBLE
             mBinding.pbCheck.max = if (total > 0) total else 1
             mBinding.pbCheck.progress = done
@@ -473,13 +476,24 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 "检测中…"
             }
         } else {
-            mBinding.tvCheckStop.visibility = View.GONE
+            // 结束后按钮复用为「清除不可用」：有失败项才出现
+            if (checker.failCount > 0) {
+                mBinding.tvCheckStop.text = "清除不可用"
+                mBinding.tvCheckStop.visibility = View.VISIBLE
+            } else {
+                mBinding.tvCheckStop.visibility = View.GONE
+            }
             mBinding.pbCheck.max = if (total > 0) total else 1
             mBinding.pbCheck.progress = done
             val seconds = (checker.costMs / 1000).coerceAtLeast(0)
-            val prefix = if (checker.isStopped) "检测已停止" else "上次检测"
+            val timeText = if (checker.savedAt > 0) formatCheckTime(checker.savedAt) else ""
             mBinding.tvCheckStatus.text = buildString {
-                append(prefix).append("：可用 ").append(checker.okCount)
+                when {
+                    checker.isStopped -> append("检测已停止：")
+                    timeText.isNotEmpty() -> append("上次检测 ").append(timeText).append("：")
+                    else -> append("上次检测：")
+                }
+                append("可用 ").append(checker.okCount)
                 append(" · 不可用 ").append(checker.failCount)
                 if (seconds > 0) append("（${seconds}s）")
                 append(" · 点此查看详情")
@@ -504,6 +518,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
 
     override fun onResume() {
         super.onResume()
+        // 上次的检测结果从本地恢复，进页面就能看到每行的可用状态
+        checker.restore()
+        // 已经删掉的订阅不该继续占着统计数字
+        checker.retainResults(mSubscriptions.mapNotNull { it.url })
         checker.addListener(this)
         refreshCheckStatus()
         // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
@@ -553,6 +571,74 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
     }
 
+    private fun formatCheckTime(timestamp: Long): String {
+        return try {
+            java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                .format(java.util.Date(timestamp))
+        } catch (th: Throwable) {
+            ""
+        }
+    }
+
+    /** 「清除不可用」：删掉检测失败且没在使用的订阅 */
+    private fun confirmRemoveUnavailable() {
+        if (checker.isRunning) {
+            ToastUtils.showLong("检测进行中，请先等待或停止")
+            return
+        }
+        val failedUrls = HashSet<String>()
+        for (item in checker.snapshot()) {
+            if (item.state == SubscriptionChecker.STATE_FAIL) failedUrls.add(item.url)
+        }
+        if (failedUrls.isEmpty()) {
+            ToastUtils.showShort("没有检测到不可用的订阅")
+            return
+        }
+        val targets = mSubscriptions.filter { sub ->
+            val url = sub.url
+            url != null && failedUrls.contains(url) && !sub.isChecked && url != mSelectedUrl && !sub.isBuiltIn
+        }
+        if (targets.isEmpty()) {
+            ToastUtils.showLong("不可用的订阅都是当前使用或内置的，未删除")
+            return
+        }
+        val protectedCount = failedUrls.size - targets.size
+        val message = buildString {
+            append("将删除 ").append(targets.size).append(" 个检测为不可用的订阅：")
+            for (sub in targets.take(8)) {
+                append("\n· ").append(sub.name)
+            }
+            if (targets.size > 8) append("\n…")
+            if (protectedCount > 0) {
+                append("\n\n已跳过 ").append(protectedCount).append(" 个当前使用或内置的订阅")
+            }
+            append("\n\n删除后不可撤销。")
+        }
+        XPopup.Builder(this)
+            .asConfirm("清除不可用订阅", message) {
+                removeUnavailableSubscriptions(targets)
+            }
+            .setConfirmText("删除")
+            .show()
+    }
+
+    private fun removeUnavailableSubscriptions(targets: List<Subscription>) {
+        if (targets.isEmpty()) return
+        val urls = ArrayList<String>()
+        for (sub in targets) {
+            val url = sub.url
+            if (url != null) urls.add(url)
+        }
+        mSubscriptions.removeAll { sub -> sub.url != null && urls.contains(sub.url) }
+        // 同步清掉检测记录与持久化数据，否则下次打开又把已删的源显示回来
+        checker.removeResults(urls)
+        checker.consumeResult()
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+        Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
+        refreshCheckStatus()
+        ToastUtils.showLong("已删除 ${targets.size} 个不可用订阅")
+    }
+
     private fun showCheckResultDialog() {
         if (isFinishing || isDestroyed) return
         val items = checker.snapshot()
@@ -565,8 +651,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         val badList = items.filter { it.state == SubscriptionChecker.STATE_FAIL }
         val uncheckedCount = mSubscriptions.size - total
         val seconds = (checker.costMs / 1000).coerceAtLeast(0)
+        val timeText = if (checker.savedAt > 0) formatCheckTime(checker.savedAt) else ""
         val text = buildString {
             append("检测 $total 个订阅")
+            if (timeText.isNotEmpty()) append("（").append(timeText).append("）")
             if (uncheckedCount > 0) append("，另有 $uncheckedCount 个内置配置未检测")
             append("\n可用 $okCount 个，异常 ${badList.size} 个")
             if (seconds > 0) append("（耗时 ${seconds}s）")
@@ -583,7 +671,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             }
             append("\n（长按文字可选中复制）")
         }
-        val dialog = android.app.AlertDialog.Builder(this)
+        val builder = android.app.AlertDialog.Builder(this)
             .setTitle("订阅检测结果")
             .setMessage(text)
             .setPositiveButton("复制结果") { _: android.content.DialogInterface, _: Int ->
@@ -591,7 +679,12 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 ToastUtils.showShort("已复制检测结果")
             }
             .setNegativeButton("关闭", null)
-            .create()
+        if (badList.isNotEmpty()) {
+            builder.setNeutralButton("清除不可用") { _: android.content.DialogInterface, _: Int ->
+                confirmRemoveUnavailable()
+            }
+        }
+        val dialog = builder.create()
         dialog.show()
         dialog.findViewById<android.widget.TextView>(android.R.id.message)?.setTextIsSelectable(true)
     }
