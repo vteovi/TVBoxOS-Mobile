@@ -412,17 +412,17 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         return true
     }
 
-    /** 标题栏「检测订阅」：逐个请求远程订阅，看配置还能不能正常拿到 */
+    /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
     private fun confirmSubscriptionCheck() {
-        val remoteCount = mSubscriptions.count { isRemoteSubscription(it.url) }
-        if (remoteCount == 0) {
-            ToastUtils.showLong("没有可检测的远程订阅")
+        val checkCount = mSubscriptions.count { isCheckable(it.url) }
+        if (checkCount == 0) {
+            ToastUtils.showLong("没有可检测的订阅")
             return
         }
         XPopup.Builder(this)
             .asConfirm(
                 "检测订阅",
-                "将逐个请求 $remoteCount 个远程订阅，检查能否正常获取配置。检测期间请保持网络畅通。"
+                "将按 TVBox 加载订阅的方式逐个校验 $checkCount 个订阅（含解密与配置解析），检查能否真正加载。检测期间请保持网络畅通。"
             ) {
                 startSubscriptionCheck()
             }
@@ -432,9 +432,9 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
     private fun startSubscriptionCheck() {
         checkResults.clear()
         checkStartTime = System.currentTimeMillis()
-        val remote = mSubscriptions.filter { isRemoteSubscription(it.url) }
-        showCheckLoading(1, remote.size)
-        checkSubscriptionAt(remote, 0)
+        val checkable = mSubscriptions.filter { isCheckable(it.url) }
+        showCheckLoading(1, checkable.size)
+        checkSubscriptionAt(checkable, 0)
     }
 
     private fun showCheckLoading(index: Int, total: Int) {
@@ -466,69 +466,29 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         }
         showCheckLoading(index + 1, list.size)
         val subscription = list[index]
-        OkGo.get<String>(subscription.url)
-            .tag(CHECK_SUBSCRIPTIONS_TAG)
-            // 单条 8 秒超时: 默认超时太长, 连着几个挂掉的订阅会让整个检测卡几分钟
-            .client(com.github.catvod.net.OkHttp.client(8000))
-            .execute(object : AbsCallback<String?>() {
-                override fun convertResponse(response: okhttp3.Response): String {
-                    return response.body()?.string() ?: ""
-                }
-
-                override fun onSuccess(response: Response<String?>) {
-                    checkResults.add(judgeSubscription(subscription, response.body()))
-                    checkSubscriptionAt(list, index + 1)
-                }
-
-                override fun onError(response: Response<String?>) {
-                    super.onError(response)
-                    val code = response.code()
-                    val reason = when {
-                        code > 0 -> "HTTP $code"
-                        response.exception is java.net.SocketTimeoutException -> "连接超时"
-                        else -> "连接失败"
-                    }
+        // 交给 ApiConfig 走 TVBox 自己的加载链路: 地址修正(clan:// / ;pk; / 缺 scheme)、
+        // UA 与 Accept、FindResult 解密、相对路径修正, 再按 parseJson 的字段要求校验。
+        // 自己发 HTTP 请求判断"能拿到 JSON"是不够的 —— 加密订阅、clan 地址、
+        // 以及 sites 元素缺 key/name/type/api 的情况都会判错。
+        ApiConfig.get().checkConfig(subscription.url, object : ApiConfig.ConfigCheckCallback {
+            override fun onResult(ok: Boolean, detail: String) {
+                // OkGo 的回调线程取决于配置, 统一回主线程再更新进度与列表
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     checkResults.add(
-                        SubscriptionCheckResult(displayName(subscription), subscription.url, false, reason)
+                        SubscriptionCheckResult(displayName(subscription), subscription.url, ok, detail)
                     )
                     checkSubscriptionAt(list, index + 1)
                 }
-            })
+            }
+        })
     }
 
-    /** 判断返回内容是不是一份能用的配置 */
-    private fun judgeSubscription(subscription: Subscription, body: String?): SubscriptionCheckResult {
-        val name = displayName(subscription)
-        val url = subscription.url
-        if (body.isNullOrBlank()) {
-            return SubscriptionCheckResult(name, url, false, "内容为空")
-        }
-        return try {
-            val json = JsonParser.parseString(body)
-            if (!json.isJsonObject) {
-                return SubscriptionCheckResult(name, url, false, "格式异常（不是 JSON 对象）")
-            }
-            val obj = json.asJsonObject
-            val spiderNode = obj.get("spider")
-            val hasSpider = spiderNode != null && !spiderNode.isJsonNull
-            val siteCount = (obj.get("sites")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
-            val lineCount = (obj.get("urls")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
-            val storeCount = (obj.get("storeHouse")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
-            val liveCount = (obj.get("lives")?.takeIf { it.isJsonArray }?.asJsonArray)?.size() ?: 0
-            if (siteCount == 0 && !hasSpider && lineCount == 0 && storeCount == 0 && liveCount == 0) {
-                return SubscriptionCheckResult(name, url, false, "内容异常（缺少 sites/spider 等配置）")
-            }
-            val detail = when {
-                siteCount > 0 -> "可用（$siteCount 个源）"
-                lineCount > 0 -> "可用（$lineCount 条线路）"
-                storeCount > 0 -> "可用（$storeCount 个仓库）"
-                liveCount > 0 -> "可用（$liveCount 个直播源）"
-                else -> "可用"
-            }
-            SubscriptionCheckResult(name, url, true, detail)
-        } catch (th: Throwable) {
-            SubscriptionCheckResult(name, url, false, "格式异常（JSON 解析失败）")
-        }
+    /** 内置本地配置依赖本地服务/文件，检测不出真实可用性，跳过 */
+    private fun isCheckable(url: String?): Boolean {
+        val value = url?.trim().orEmpty()
+        if (value.isEmpty()) return false
+        return !value.startsWith("clan://localhost/")
     }
 
     private fun displayName(subscription: Subscription): String {
@@ -566,8 +526,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         val localCount = mSubscriptions.size - total
         val seconds = ((System.currentTimeMillis() - checkStartTime) / 1000).coerceAtLeast(0)
         val text = buildString {
-            append("检测 $total 个远程订阅")
-            if (localCount > 0) append("，另有 $localCount 个本地订阅未检测")
+            append("检测 $total 个订阅")
+            if (localCount > 0) append("，另有 $localCount 个内置配置未检测")
             append("\n可用 $okCount 个，异常 ${badList.size} 个")
             if (seconds > 0) append("（耗时 ${seconds}s）")
             if (badList.isEmpty()) {

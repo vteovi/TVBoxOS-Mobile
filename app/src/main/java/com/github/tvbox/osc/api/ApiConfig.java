@@ -170,6 +170,167 @@ public class ApiConfig {
         return new String[]{configUrl, tempKey};
     }
 
+    /** 订阅检测结果回调 */
+    public interface ConfigCheckCallback {
+        void onResult(boolean ok, String detail);
+    }
+
+    private static class CheckOutcome {
+        final boolean ok;
+        final String detail;
+
+        CheckOutcome(boolean ok, String detail) {
+            this.ok = ok;
+            this.detail = detail;
+        }
+    }
+
+    /**
+     * 按 TVBox 自己加载订阅的方式检测一个地址是否可用。
+     *
+     * <p>与 {@link #loadConfig} 走完全相同的链路：同样的地址修正（{@code clan://}、{@code ;pk;} 密钥、
+     * 缺 scheme 补 http）、同样的 UA/Accept、同样的 {@link #FindResult} 解密（AES/CBC、base64、HTML 包裹）
+     * 与相对路径修正；拿到内容后再按 {@code parseJson} 的硬性字段要求校验。
+     * 区别只有一点：只读不写 —— 不写缓存、不改当前正在使用的站点列表。</p>
+     */
+    public void checkConfig(final String apiUrl, final ConfigCheckCallback callback) {
+        if (callback == null) return;
+        if (TextUtils.isEmpty(apiUrl)) {
+            callback.onResult(false, "地址为空");
+            return;
+        }
+        if (apiUrl.startsWith("assets://")) {
+            try {
+                String json = readAssetConfig(apiUrl.substring("assets://".length()));
+                CheckOutcome outcome = validateConfigContent(json);
+                callback.onResult(outcome.ok, outcome.detail);
+            } catch (Throwable th) {
+                callback.onResult(false, "读取内置配置失败");
+            }
+            return;
+        }
+        if (apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
+            try {
+                String json = readContentConfig(Uri.parse(apiUrl));
+                CheckOutcome outcome = validateConfigContent(json);
+                callback.onResult(outcome.ok, outcome.detail);
+            } catch (Throwable th) {
+                callback.onResult(false, "无法读取本地配置文件");
+            }
+            return;
+        }
+        String[] resolved = resolveConfigUrl(apiUrl);
+        final String configUrl = resolved[0];
+        final String configKey = resolved[1];
+        OkGo.<String>get(configUrl)
+                // 检测要能及时止损: 默认超时下, 几个挂掉的地址就能把整轮检测拖上几分钟
+                .client(com.github.catvod.net.OkHttp.client(8000))
+                .headers("User-Agent", userAgent)
+                .headers("Accept", requestAccept)
+                .execute(new AbsCallback<String>() {
+                    @Override
+                    public String convertResponse(okhttp3.Response response) throws Throwable {
+                        String result = "";
+                        if (response.body() != null) {
+                            result = FindResult(response.body().string(), configKey);
+                        }
+                        if (apiUrl.startsWith("clan")) {
+                            result = clanContentFix(clanToAddress(apiUrl), result);
+                        }
+                        // 假相对路径：和正式加载一样先修正，否则 "./xxx" 之类的地址会被判成无效 JSON
+                        return fixContentPath(apiUrl, result);
+                    }
+
+                    @Override
+                    public void onSuccess(Response<String> response) {
+                        CheckOutcome outcome = validateConfigContent(response.body());
+                        callback.onResult(outcome.ok, outcome.detail);
+                    }
+
+                    @Override
+                    public void onError(Response<String> response) {
+                        super.onError(response);
+                        callback.onResult(false, describeCheckError(response));
+                    }
+                });
+    }
+
+    private String describeCheckError(Response<String> response) {
+        int code = response.code();
+        if (code > 0) return "HTTP " + code;
+        Throwable th = response.getException();
+        if (th instanceof java.net.SocketTimeoutException) return "连接超时";
+        if (th instanceof java.net.UnknownHostException) return "域名无法解析";
+        if (th instanceof javax.net.ssl.SSLException) return "HTTPS 证书错误";
+        return "连接失败";
+    }
+
+    /**
+     * 按 parseJson 的硬性要求校验配置内容。
+     *
+     * <p>parseJson 里 site 的 key/name/type/api 都是直接 getAsString()/getAsInt()，
+     * 少一个就抛异常、整份配置加载失败；这里逐项对齐，避免"有 sites 就算可用"的误判。</p>
+     */
+    private CheckOutcome validateConfigContent(String content) {
+        if (content == null || content.trim().isEmpty()) {
+            return new CheckOutcome(false, "内容为空");
+        }
+        JsonObject info;
+        try {
+            info = new Gson().fromJson(content, JsonObject.class);
+        } catch (Throwable th) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        if (info == null) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        int lineCount = jsonArraySize(info, "urls");
+        int storeCount = jsonArraySize(info, "storeHouse");
+        int siteCount = jsonArraySize(info, "sites");
+        if (siteCount == 0) {
+            // 多线路/多仓地址在订阅页导入时会被展开成独立订阅，这里只确认结构完整
+            if (lineCount > 0) return new CheckOutcome(true, "多线路（" + lineCount + " 条线路）");
+            if (storeCount > 0) return new CheckOutcome(true, "多仓（" + storeCount + " 个源）");
+            return new CheckOutcome(false, "缺少 sites（TVBox 无法解析）");
+        }
+        int valid = 0;
+        int broken = 0;
+        JsonArray sites = info.get("sites").getAsJsonArray();
+        for (JsonElement element : sites) {
+            if (!element.isJsonObject()) {
+                broken++;
+                continue;
+            }
+            JsonObject site = element.getAsJsonObject();
+            boolean typeOk = site.has("type") && site.get("type").isJsonPrimitive()
+                    && site.get("type").getAsJsonPrimitive().isNumber();
+            if (!hasText(site, "key") || !hasText(site, "name") || !hasText(site, "api") || !typeOk) {
+                broken++;
+                continue;
+            }
+            valid++;
+        }
+        if (valid == 0) {
+            return new CheckOutcome(false, "sites 里没有可用的源（缺 key/name/type/api）");
+        }
+        StringBuilder detail = new StringBuilder("可用（").append(valid).append(" 个源");
+        if (broken > 0) detail.append("，").append(broken).append(" 个缺字段");
+        detail.append("）");
+        return new CheckOutcome(true, detail.toString());
+    }
+
+    private static int jsonArraySize(JsonObject info, String key) {
+        JsonElement element = info.get(key);
+        if (element == null || !element.isJsonArray()) return 0;
+        return element.getAsJsonArray().size();
+    }
+
+    private static boolean hasText(JsonObject obj, String key) {
+        JsonElement element = obj.get(key);
+        return element != null && element.isJsonPrimitive()
+                && !element.getAsString().trim().isEmpty();
+    }
+
     /**
      * 预取某个订阅的配置和它依赖的爬虫 jar，只写本地缓存，不解析、不动当前界面用的站点列表。
      *
