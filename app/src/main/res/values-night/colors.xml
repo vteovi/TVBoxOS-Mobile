@@ -10,6 +10,9 @@
     <color name="text_foreground">#FFFFFF</color>
     <color name="text_sub_foreground">#AFAFAF</color>
 
+    <!-- 深色下用亮一点的绿，纯深绿在纯黑背景上几乎看不见 -->
+    <color name="check_ok">#66BB6A</color>
+
     <!-- 大屏首页顶部长条搜索框 -->
     <color name="search_box_bg">#1C1C1C</color>
     <color name="search_box_stroke">#3A3A3A</color>

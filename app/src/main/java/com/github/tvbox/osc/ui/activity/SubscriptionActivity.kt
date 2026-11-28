@@ -12,6 +12,7 @@ import com.blankj.utilcode.util.ToastUtils
 import com.chad.library.adapter.base.BaseQuickAdapter
 import com.github.tvbox.osc.R
 import com.github.tvbox.osc.api.ApiConfig
+import com.github.tvbox.osc.api.SubscriptionChecker
 import com.github.tvbox.osc.base.BaseVbActivity
 import com.github.tvbox.osc.bean.Source
 import com.github.tvbox.osc.bean.Subscription
@@ -36,11 +37,11 @@ import com.orhanobut.hawk.Hawk
 import java.util.Locale
 import java.util.function.Consumer
 
-class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
+class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
+    SubscriptionChecker.Listener {
 
     companion object {
         private const val CLEANUP_SUBSCRIPTIONS_TAG = "cleanup_subscriptions"
-        private const val CHECK_SUBSCRIPTIONS_TAG = "check_subscriptions"
         private const val REQUEST_OPEN_SUBSCRIPTION_FILE = 9001
     }
 
@@ -51,16 +52,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
     private val mSources: MutableList<Source> = ArrayList()
     private var destinationAfterFinish: Int? = null
     private var pendingLocalChecked = false
-    private val checkResults = ArrayList<SubscriptionCheckResult>()
-    private var checkLoading: com.lxj.xpopup.impl.LoadingPopupView? = null
-    private var checkStartTime = 0L
-
-    private data class SubscriptionCheckResult(
-        val name: String,
-        val url: String,
-        val ok: Boolean,
-        val reason: String
-    )
+    private val checker = SubscriptionChecker.get()
 
     override fun init() {
 
@@ -83,6 +75,16 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         }
         mBinding.ivCheckSubscriptions.setOnClickListener {
             confirmSubscriptionCheck()
+        }
+        mBinding.tvCheckStop.setOnClickListener {
+            stopSubscriptionCheck()
+        }
+        mBinding.llCheckStatus.setOnClickListener {
+            if (checker.isRunning) {
+                ToastUtils.showShort("正在检测，可点右侧「停止」中断")
+            } else if (checker.hasResult()) {
+                showCheckResultDialog()
+            }
         }
 
         mBinding.titleBar.rightView.setOnClickListener {//添加订阅
@@ -414,74 +416,102 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
 
     /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
     private fun confirmSubscriptionCheck() {
-        val checkCount = mSubscriptions.count { isCheckable(it.url) }
-        if (checkCount == 0) {
+        if (checker.isRunning) {
+            ToastUtils.showLong("检测正在进行中，可点状态条右侧的「停止」结束")
+            return
+        }
+        val checkable = mSubscriptions.filter { isCheckable(it.url) }
+        if (checkable.isEmpty()) {
             ToastUtils.showLong("没有可检测的订阅")
             return
         }
         XPopup.Builder(this)
             .asConfirm(
                 "检测订阅",
-                "将按 TVBox 加载订阅的方式逐个校验 $checkCount 个订阅（含解密与配置解析），检查能否真正加载。检测期间请保持网络畅通。"
+                "将按 TVBox 加载订阅的方式逐个校验 ${checkable.size} 个订阅（含解密与配置解析），检查能否真正加载。\n检测在后台进行，切到其他页面也会继续；需要中断时点状态条右侧的「停止」。"
             ) {
-                startSubscriptionCheck()
+                startSubscriptionCheck(checkable)
             }
             .show()
     }
 
-    private fun startSubscriptionCheck() {
-        checkResults.clear()
-        checkStartTime = System.currentTimeMillis()
-        val checkable = mSubscriptions.filter { isCheckable(it.url) }
-        showCheckLoading(1, checkable.size)
-        checkSubscriptionAt(checkable, 0)
-    }
-
-    private fun showCheckLoading(index: Int, total: Int) {
-        val text = "正在检测 $index/$total…"
-        if (checkLoading == null) {
-            checkLoading = XPopup.Builder(this)
-                .isLightNavigationBar(true)
-                .hasShadowBg(false)
-                .asLoading(text)
-            checkLoading?.show()
-        } else {
-            checkLoading?.setTitle(text)
-        }
-    }
-
-    private fun dismissCheckLoading() {
-        checkLoading?.dismiss()
-        checkLoading = null
-    }
-
-    private fun checkSubscriptionAt(list: List<Subscription>, index: Int) {
-        // 检测是串行回调, 中途退出页面后回调还会回来, 不能再去碰已销毁的 View
-        if (isFinishing || isDestroyed) return
-        if (index >= list.size) {
-            dismissCheckLoading()
-            reorderByCheckResult()
-            showCheckResultDialog()
+    private fun startSubscriptionCheck(list: List<Subscription>) {
+        if (!checker.start(list)) {
+            ToastUtils.showLong("检测未能启动，请稍后重试")
             return
         }
-        showCheckLoading(index + 1, list.size)
-        val subscription = list[index]
-        // 交给 ApiConfig 走 TVBox 自己的加载链路: 地址修正(clan:// / ;pk; / 缺 scheme)、
-        // UA 与 Accept、FindResult 解密、相对路径修正, 再按 parseJson 的字段要求校验。
-        // 自己发 HTTP 请求判断"能拿到 JSON"是不够的 —— 加密订阅、clan 地址、
-        // 以及 sites 元素缺 key/name/type/api 的情况都会判错。
-        ApiConfig.get().checkConfig(subscription.url, object : ApiConfig.ConfigCheckCallback {
-            override fun onResult(ok: Boolean, detail: String) {
-                // OkGo 的回调线程取决于配置, 统一回主线程再更新进度与列表
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    checkResults.add(
-                        SubscriptionCheckResult(displayName(subscription), subscription.url, ok, detail)
-                    )
-                    checkSubscriptionAt(list, index + 1)
-                }
+        refreshCheckStatus()
+    }
+
+    private fun stopSubscriptionCheck() {
+        if (!checker.isRunning) return
+        checker.stop()
+        ToastUtils.showLong("已停止检测")
+    }
+
+    /**
+     * 顶部检测状态条 + 每行的检测状态。
+     * 检测过程中实时显示「检测中 3/12 · 订阅名」，结束后变成本轮汇总，点一下能看详情。
+     */
+    private fun refreshCheckStatus() {
+        if (isFinishing || isDestroyed) return
+        if (!checker.isRunning && !checker.hasResult()) {
+            mBinding.llCheckStatus.visibility = View.GONE
+            return
+        }
+        mBinding.llCheckStatus.visibility = View.VISIBLE
+        val total = checker.total
+        val done = checker.doneCount
+        if (checker.isRunning) {
+            mBinding.tvCheckStop.visibility = View.VISIBLE
+            mBinding.pbCheck.max = if (total > 0) total else 1
+            mBinding.pbCheck.progress = done
+            val current = checker.currentName
+            mBinding.tvCheckStatus.text = if (total > 0) {
+                "检测中 $done/$total" + if (current.isNotEmpty()) " · $current" else ""
+            } else {
+                "检测中…"
             }
-        })
+        } else {
+            mBinding.tvCheckStop.visibility = View.GONE
+            mBinding.pbCheck.max = if (total > 0) total else 1
+            mBinding.pbCheck.progress = done
+            val seconds = (checker.costMs / 1000).coerceAtLeast(0)
+            val prefix = if (checker.isStopped) "检测已停止" else "上次检测"
+            mBinding.tvCheckStatus.text = buildString {
+                append(prefix).append("：可用 ").append(checker.okCount)
+                append(" · 不可用 ").append(checker.failCount)
+                if (seconds > 0) append("（${seconds}s）")
+                append(" · 点此查看详情")
+            }
+        }
+        // 行内的等待/检测中/可用/不可用状态
+        mSubscriptionAdapter.notifyDataSetChanged()
+    }
+
+    override fun onCheckChanged() {
+        refreshCheckStatus()
+    }
+
+    override fun onCheckFinished() {
+        if (isFinishing || isDestroyed) return
+        // 用户手动停止的不弹结果，状态条上已经写明「已停止」
+        if (checker.isStopped) return
+        checker.consumeResult()
+        reorderByCheckResult()
+        showCheckResultDialog()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checker.addListener(this)
+        refreshCheckStatus()
+        // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
+        if (!checker.isRunning && checker.isResultPending) {
+            checker.consumeResult()
+            reorderByCheckResult()
+            showCheckResultDialog()
+        }
     }
 
     /** 内置本地配置依赖本地服务/文件，检测不出真实可用性，跳过 */
@@ -502,14 +532,19 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
     }
 
     /**
-     * 检测完把可用订阅排到前面，异常项沉到末尾；本地/未检测的排在两者之间。
+     * 检测完把可用订阅排到前面，异常项沉到末尾；未检测的排在两者之间。
      * 组内保持原有顺序（稳定排序），置顶与当前选中的优先级仍由 SubscriptionAdapter 保证。
      */
     private fun reorderByCheckResult() {
-        if (checkResults.isEmpty()) return
+        val items = checker.snapshot()
+        if (items.isEmpty()) return
         val status = HashMap<String, Int>()
-        for (result in checkResults) {
-            status[subscriptionKey(result.url)] = if (result.ok) 0 else 2
+        for (item in items) {
+            status[subscriptionKey(item.url)] = when (item.state) {
+                SubscriptionChecker.STATE_OK -> 0
+                SubscriptionChecker.STATE_FAIL -> 2
+                else -> 1
+            }
         }
         val reordered = mSubscriptions.sortedBy { status[subscriptionKey(it.url)] ?: 1 }
         mSubscriptions.clear()
@@ -520,14 +555,19 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
 
     private fun showCheckResultDialog() {
         if (isFinishing || isDestroyed) return
-        val total = checkResults.size
-        val okCount = checkResults.count { it.ok }
-        val badList = checkResults.filter { !it.ok }
-        val localCount = mSubscriptions.size - total
-        val seconds = ((System.currentTimeMillis() - checkStartTime) / 1000).coerceAtLeast(0)
+        val items = checker.snapshot()
+        if (items.isEmpty()) {
+            ToastUtils.showLong("还没有检测结果")
+            return
+        }
+        val total = items.size
+        val okCount = checker.okCount
+        val badList = items.filter { it.state == SubscriptionChecker.STATE_FAIL }
+        val uncheckedCount = mSubscriptions.size - total
+        val seconds = (checker.costMs / 1000).coerceAtLeast(0)
         val text = buildString {
             append("检测 $total 个订阅")
-            if (localCount > 0) append("，另有 $localCount 个内置配置未检测")
+            if (uncheckedCount > 0) append("，另有 $uncheckedCount 个内置配置未检测")
             append("\n可用 $okCount 个，异常 ${badList.size} 个")
             if (seconds > 0) append("（耗时 ${seconds}s）")
             if (badList.isEmpty()) {
@@ -535,7 +575,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
             } else {
                 append("\n\n异常订阅：")
                 for (item in badList) {
-                    append("\n× ").append(item.name).append("\n     ").append(item.reason)
+                    append("\n× ").append(item.name).append("\n     ").append(item.detail)
                 }
             }
             if (badList.isNotEmpty()) {
@@ -737,6 +777,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
 
     override fun onPause() {
         super.onPause()
+        // 只取消界面刷新，不断检测：检测本身在应用级单例里跑，切页面/回桌面都继续
+        checker.removeListener(this)
         // 更新缓存
         Hawk.put(HawkConfig.API_URL, mSelectedUrl)
         Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
@@ -770,6 +812,6 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
-        OkGo.getInstance().cancelTag(CHECK_SUBSCRIPTIONS_TAG)
+        // 检测请求不打 tag、也不在这里取消：离开页面后它还要继续跑完
     }
 }

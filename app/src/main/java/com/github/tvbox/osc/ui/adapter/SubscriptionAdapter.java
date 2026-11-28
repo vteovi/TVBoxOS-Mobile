@@ -2,8 +2,10 @@ package com.github.tvbox.osc.ui.adapter;
 
 import android.view.View;
 import android.widget.ImageView;
+import android.widget.TextView;
 
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 
 import com.blankj.utilcode.util.ColorUtils;
 import com.blankj.utilcode.util.LogUtils;
@@ -12,6 +14,7 @@ import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.chad.library.adapter.base.BaseQuickAdapter;
 import com.chad.library.adapter.base.BaseViewHolder;
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.api.SubscriptionChecker;
 import com.github.tvbox.osc.bean.Subscription;
 import com.github.tvbox.osc.bean.VideoFolder;
 import com.github.tvbox.osc.bean.VideoInfo;
@@ -35,6 +38,41 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         if (!item.isBuiltIn()) {
             helper.addOnClickListener(R.id.iv_del);
         }
+        TextView tvStatus = helper.getView(R.id.tv_status);
+        applyCheckStatus(tvStatus, item.getUrl());
+    }
+
+    /**
+     * 行内检测状态：每行都要能看出「等待 / 检测中 / 可用 / 不可用」。
+     * 检测过程中列表会不断 notifyDataSetChanged，所以每次 convert 都去检测器里取一次最新状态。
+     */
+    private void applyCheckStatus(TextView view, String url) {
+        if (view == null) return;
+        SubscriptionChecker.Item result = SubscriptionChecker.get().getItem(url);
+        if (result == null || result.state == SubscriptionChecker.STATE_NONE) {
+            view.setVisibility(View.GONE);
+            return;
+        }
+        int colorRes;
+        String text;
+        if (result.state == SubscriptionChecker.STATE_WAITING) {
+            text = "等待检测…";
+            colorRes = R.color.text_sub_foreground;
+        } else if (result.state == SubscriptionChecker.STATE_RUNNING) {
+            text = "检测中…";
+            colorRes = R.color.colorPrimary;
+        } else if (result.ok) {
+            text = result.detail != null && result.detail.startsWith("可用")
+                    ? result.detail : "可用 · " + (result.detail == null ? "" : result.detail);
+            colorRes = R.color.check_ok;
+        } else {
+            text = result.detail == null || result.detail.isEmpty()
+                    ? "不可用" : "不可用 · " + result.detail;
+            colorRes = R.color.red;
+        }
+        view.setText(text);
+        view.setTextColor(ContextCompat.getColor(view.getContext(), colorRes));
+        view.setVisibility(View.VISIBLE);
     }
 
     /**
