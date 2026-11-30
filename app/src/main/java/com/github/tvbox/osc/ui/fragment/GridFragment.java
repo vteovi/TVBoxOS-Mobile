@@ -392,9 +392,35 @@ public class GridFragment extends BaseLazyFragment {
         bindListResult();
     }
 
+    /** 蜘蛛没就绪时，列表请求最多等这么多轮（400ms 一轮 ≈ 10s） */
+    private static final int MAX_SPIDER_WAIT = 25;
+    private int mSpiderWaitCount = 0;
+
+    private final Runnable mSpiderWaitRunnable = new Runnable() {
+        @Override
+        public void run() {
+            requestList();
+        }
+    };
+
     /** 发起一次当前分类的列表请求（page 由调用方维护），统一登记"正在等回调" */
     private void requestList() {
         if (sourceViewModel == null) return;
+        // 蜘蛛还没加载好就别发请求：冷启动时首页分栏被缓存标签抢先创建，
+        // 这时 getCSP 拿到的是 SpiderNull，请求必然空手而归 → 点第二个分栏一片空白。
+        // 等 jar 落地（每 400ms 复查一次）再发，等太久（约 10s）就照常发，交给空结果重试兜底。
+        if (!ApiConfig.get().isSpiderReady(ApiConfig.get().getHomeSourceBean())
+                && ApiConfig.get().isSpiderLoading()
+                && mSpiderWaitCount < MAX_SPIDER_WAIT) {
+            mSpiderWaitCount++;
+            mWaitingList = false;
+            if (mGridView != null) {
+                mGridView.removeCallbacks(mSpiderWaitRunnable);
+                mGridView.postDelayed(mSpiderWaitRunnable, 400);
+            }
+            return;
+        }
+        mSpiderWaitCount = 0;
         mWaitingList = true;
         mListReqAt = android.os.SystemClock.elapsedRealtime();
         mLoading = true;
@@ -448,6 +474,7 @@ public class GridFragment extends BaseLazyFragment {
                 } else {
                     showSuccess();
                     isLoad = true;
+                    mEmptyRetryCount = 0;
                     gridAdapter.setNewData(absXml.movie.videoList);
                 }
             } else {
@@ -478,7 +505,16 @@ public class GridFragment extends BaseLazyFragment {
             }
         } else {
             if(page == 1){
-                showEmpty();
+                if (mEmptyRetryCount < MAX_EMPTY_RETRY) {
+                    // 别急着判空：多数是蜘蛛还没就绪/源站抖了一下。
+                    // 第一次还转圈（几秒内通常就回来了），后面几轮切到空态静默重试，
+                    // 免得真的空分类时让用户对着转圈干等。
+                    if (mEmptyRetryCount == 0) showLoading();
+                    else showEmpty();
+                    scheduleEmptyRetry();
+                } else {
+                    showEmpty();
+                }
             }else{
                 if (!autoFill) {
                     Toast.makeText(getContext(), "没有更多了", Toast.LENGTH_SHORT).show();
@@ -491,6 +527,17 @@ public class GridFragment extends BaseLazyFragment {
         scheduleAutoFill();
     }
 
+    /**
+     * 第一页拿到空结果时的自动重试次数。
+     *
+     * <p>冷启动时首页分栏会先用缓存标签抢时间创建，此时蜘蛛 jar 可能还在 dex 优化，
+     * {@code getCSP} 拿到的是 SpiderNull，列表必然是空；源站（尤其豆瓣类）偶尔也会抖一下。
+     * 原来这种情况直接 showEmpty() 收场、再也不重试，表现就是「第二个分栏空白、时好时坏，
+     * 长按刷新（重建 Activity、蜘蛛已在内存里）又好了」。
+     */
+    private int mEmptyRetryCount = 0;
+    private static final int MAX_EMPTY_RETRY = 3;
+
     /** 连续自动补页的次数上限：避免「源本身每页只给一两条」时把整个目录都拉下来 */
     private int mAutoFillCount = 0;
     /** 当前这次请求是否是自动补页发起的（用于抑制额外的提示） */
@@ -500,6 +547,31 @@ public class GridFragment extends BaseLazyFragment {
         @Override
         public void run() {
             autoFillViewport();
+        }
+    };
+
+    /**
+     * 第一页空结果的重试：2s / 6s / 12s，给蜘蛛加载和源站恢复留时间。
+     * 有数据、切分类、换筛选都会把计数清零。
+     */
+    private void scheduleEmptyRetry() {
+        if (mGridView == null) return;
+        long delay;
+        if (mEmptyRetryCount == 0) delay = 2000;
+        else if (mEmptyRetryCount == 1) delay = 6000;
+        else delay = 12000;
+        mEmptyRetryCount++;
+        mGridView.removeCallbacks(mEmptyRetryRunnable);
+        mGridView.postDelayed(mEmptyRetryRunnable, delay);
+    }
+
+    private final Runnable mEmptyRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded() || mGridView == null || gridAdapter == null || sortData == null) return;
+            if (mLoading || isLoad || !gridAdapter.getData().isEmpty()) return;
+            page = 1;
+            requestList();
         }
     };
 
@@ -579,6 +651,9 @@ public class GridFragment extends BaseLazyFragment {
         }
         isLoad = false;
         mAutoFillCount = 0;
+        mEmptyRetryCount = 0;
+        mSpiderWaitCount = 0;
+        if (mGridView != null) mGridView.removeCallbacks(mEmptyRetryRunnable);
         scrollTop();
 
         // 第一页先读本地缓存，立即显示上次内容，后台再发网络请求刷新

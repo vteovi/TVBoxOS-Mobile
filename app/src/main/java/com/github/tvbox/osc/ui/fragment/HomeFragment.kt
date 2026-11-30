@@ -192,12 +192,23 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
             mHandler.removeCallbacks(sortTimeoutTask)
             sortDataReady = true
             showSuccess()
-            // 一个分栏都没拿到（蜘蛛还没就绪/接口超时）：自动重试一次，避免停在空页面
+            // 一个分栏都没拿到（蜘蛛还没就绪/接口超时）：分几次重试，避免停在空页面。
+            // 冷启动时 jar 走 dex 优化要好几秒，只重试一次（3s）经常还是空，
+            // 结果首页用缓存标签渲染、点进去却没内容，只能长按刷新重建。
             val sortList = absXml?.classes?.sortList
-            if ((sortList == null || sortList.isEmpty()) && sortRetryCount < 1) {
-                sortRetryCount++
-                mHandler.removeCallbacks(sortRetryTask)
-                mHandler.postDelayed(sortRetryTask, 3000L)
+            if (sortList == null || sortList.isEmpty()) {
+                if (sortRetryCount < 3) {
+                    val delay = when (sortRetryCount) {
+                        0 -> 3000L
+                        1 -> 8000L
+                        else -> 15000L
+                    }
+                    sortRetryCount++
+                    mHandler.removeCallbacks(sortRetryTask)
+                    mHandler.postDelayed(sortRetryTask, delay)
+                }
+            } else {
+                sortRetryCount = 0
             }
             val oldSortIds = mSortDataList.map { it.id }
             mSortDataList =

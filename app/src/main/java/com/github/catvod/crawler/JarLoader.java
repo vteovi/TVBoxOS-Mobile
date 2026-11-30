@@ -113,6 +113,14 @@ public class JarLoader {
         }
     }
 
+    /**
+     * 指定的 jar key 是否已经注册过类加载器（“main” 即当前订阅的全局蜘蛛）。
+     * 首页用它判断蜘蛛是否就绪，就绪前不要发列表请求，否则拿到的是 SpiderNull。
+     */
+    public boolean hasLoader(String key) {
+        return key != null && classLoaders.containsKey(key);
+    }
+
     private boolean loadClassLoader(String jar, String key) {
         // 与 load() 共用同一把锁（可重入），保证类加载器表的读写不会交错
         synchronized (loadLock) {

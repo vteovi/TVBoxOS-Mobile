@@ -1420,6 +1420,27 @@ public class ApiConfig {
         return spider;
     }
 
+    /**
+     * 当前订阅的全局蜘蛛是否已经加载好。
+     *
+     * <p>冷启动时首页会先用缓存标签把分栏画出来，这时 jar 可能还在下载/dex 优化，
+     * {@link #getCSP} 返回的是 SpiderNull —— 此时发列表请求必然空手而归，
+     * 用户看到的就是「有标签、点进去一片空白，时好时坏」。
+     *
+     * <p>源自带 jar（site.jar）的情况由 {@link JarLoader#getSpider} 自己同步下载，
+     * 这里不拦，避免误判成"没就绪"一直等。
+     */
+    public boolean isSpiderReady(SourceBean sourceBean) {
+        if (sourceBean != null && !TextUtils.isEmpty(sourceBean.getJar())) return true;
+        if (TextUtils.isEmpty(spider)) return true;
+        return jarLoader.hasLoader("main");
+    }
+
+    /** 是否正在下载/加载蜘蛛 jar（首页分栏据此决定"再等一会儿"还是直接发请求） */
+    public boolean isSpiderLoading() {
+        return !jarLoadTasks.isEmpty();
+    }
+
     public Spider getCSP(SourceBean sourceBean) {
         boolean js = sourceBean.getApi().endsWith(".js") || sourceBean.getApi().contains(".js?");
         if (js) return jsLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
