@@ -111,6 +111,31 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         }
     }
 
+    /**
+     * 冷启动白屏自愈：真到了要自动重载的地步，一个进程只做一次，避免反复重建首页。
+     */
+    private var blankRecovered = false
+    private var firstResume = true
+
+    /**
+     * 冷启动兜底：配置/分栏的回调一旦丢了（Activity 被暂停、缓存命中后网络返回内容没变而
+     * 不再回调等），首页就会一直空着，只能靠用户长按左上角手动刷新。
+     * 这里等一段时间还没有任何分栏，就自动走一次「和长按刷新完全相同」的重载（带缓存重建首页）。
+     */
+    private val blankWatchdogTask = Runnable {
+        if (fragments.isNotEmpty() || !isAdded || isDetached) return@Runnable
+        if (sortDataReady || blankRecovered) return@Runnable
+        blankRecovered = true
+        ToastUtils.showShort("正在重新加载数据源…")
+        refreshHomeSources()
+    }
+
+    private fun scheduleBlankWatchdog() {
+        if (fragments.isNotEmpty()) return
+        mHandler.removeCallbacks(blankWatchdogTask)
+        mHandler.postDelayed(blankWatchdogTask, BLANK_WATCHDOG_MS)
+    }
+
     var errorTipDialog: TipDialog? = null
 
     /**
@@ -146,6 +171,7 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         // 老机型、弱网、源站慢的时候之前是整屏空白一直等，现在至少立刻有内容
         renderTabsPlaceholder()
         initData()
+        scheduleBlankWatchdog()
     }
 
     /**
@@ -216,6 +242,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     private fun initData() {
         val mainActivity = mActivity as MainActivity
         onlyConfigChanged = mainActivity.useCacheConfig
+        // 冷启动白屏这类问题只能靠日志定位（用户侧看不到），把关键状态打出来
+        System.out.println("[home] initData dataInitOk=" + dataInitOk + " jarInitOk=" + jarInitOk
+                + " loaded=" + ApiConfig.get().loadedApiUrl + " want=" + Hawk.get(HawkConfig.API_URL, "")
+                + " tabs=" + mSortDataList.size + " fragments=" + fragments.size)
 
         // 内存里的站点列表不是当前订阅解析出来的（刚切过订阅、新配置还没解析完）：
         // 这时如果照常往下走，首页标签、站点推荐、聚合搜索用的都还是上一个订阅的源，
@@ -299,10 +329,12 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                 if (ApiConfig.get().spider.isEmpty()) {
                     jarInitOk = true
                 }
+                System.out.println("[home] loadConfig success spider=" + ApiConfig.get().spider)
                 mHandler.postDelayed({ initData() }, 50)
             }
 
             override fun error(msg: String) {
+                System.out.println("[home] loadConfig error " + msg)
                 if (msg.equals("-1", ignoreCase = true)) {
                     mHandler.post {
                         dataInitOk = true
@@ -482,6 +514,7 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                 }
             //tab和vp绑定
             install(mBinding.mViewPager, mBinding.tabLayout, true)
+            if (fragments.isNotEmpty()) mHandler.removeCallbacks(blankWatchdogTask)
         }
     }
 
@@ -499,7 +532,26 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onPause() {
         super.onPause()
-        mHandler.removeCallbacksAndMessages(null)
+        // 只取消"超时/重试/自愈"这类定时任务，不清空整个消息队列：
+        // initData 是 postDelayed(50ms) 接着跑下一步的，清空队列会把它一起丢掉；
+        // 一旦此刻配置回调已经回来过（尤其缓存命中那次），首页就再没人重新初始化 ——
+        // 表现出来就是冷启动白屏、只有长按左上角刷新（重建 Activity）才能恢复。
+        mHandler.removeCallbacks(sortTimeoutTask)
+        mHandler.removeCallbacks(sortRetryTask)
+        mHandler.removeCallbacks(blankWatchdogTask)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (firstResume) {
+            firstResume = false
+            return
+        }
+        // 回到前台仍然一个分栏都没有：重新走一遍初始化，不要再等用户长按刷新
+        if (fragments.isEmpty() && isAdded) {
+            mHandler.post { initData() }
+            scheduleBlankWatchdog()
+        }
     }
 
     private fun showSiteSwitch() {
@@ -546,7 +598,13 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mHandler.removeCallbacksAndMessages(null)
         ControlManager.get().stopServer()
+    }
+
+    private companion object {
+        /** 超过这个时间还是一个分栏都没有，就认为初始化链条断了，自动重载一次 */
+        const val BLANK_WATCHDOG_MS = 15_000L
     }
 
     private fun queryHistory() {

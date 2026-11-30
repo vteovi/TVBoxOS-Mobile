@@ -872,8 +872,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onPause()
         // 只取消界面刷新，不断检测：检测本身在应用级单例里跑，切页面/回桌面都继续
         checker.removeListener(this)
-        // 更新缓存
-        Hawk.put(HawkConfig.API_URL, mSelectedUrl)
+        // 更新缓存。注意 mSelectedUrl 为空时绝对不能写：那会把首页正在用的数据源地址清掉，
+        // 下次冷启动 loadConfig 直接以"地址为空"收场，首页一片空白。
+        if (!TextUtils.isEmpty(mSelectedUrl)) {
+            Hawk.put(HawkConfig.API_URL, mSelectedUrl)
+        }
         Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
     }
 

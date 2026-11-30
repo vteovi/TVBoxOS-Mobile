@@ -577,6 +577,10 @@ public class ApiConfig {
                             // 内容没变：跳过重新解析，不打扰 UI（cacheHit 时尤其重要，避免无谓闪烁）
                             if (cacheHit && hash != null && hash.equals(cachedHash)) {
                                 writeCacheMeta(meta, hash, System.currentTimeMillis());
+                                // 缓存那次回调可能被调用方丢掉（Activity 暂停、Fragment 重建），
+                                // 内容没变时这里再补一次结果：保证调用方总能收到一次"最终"回调，
+                                // 不会永远停在加载中。重复回调是幂等的（只是按内存里的配置重绘）。
+                                callback.success(true);
                                 return;
                             }
                             parseJson(apiUrl, json);
@@ -601,7 +605,9 @@ public class ApiConfig {
                     public void onError(Response<String> response) {
                         super.onError(response);
                         if (cacheHit) {
-                            // 已用本地缓存快速回调过，网络失败不影响 UI
+                            // 已用本地缓存快速回调过，网络失败不影响 UI。
+                            // 同样再补一次 success：万一前面那次回调被丢掉，界面也能靠缓存恢复。
+                            callback.success(true);
                             return;
                         }
                         if (cache.exists()) {
