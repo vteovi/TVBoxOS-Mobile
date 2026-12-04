@@ -337,27 +337,82 @@ public class ApiConfig {
      * <p>用户在订阅页选中另一个订阅时调用：等他从订阅页回到首页，配置和 jar 都已经在本地，
      * 首页只需要解析缓存 + 加载 dex，不用再等一次几 MB 的下载。这是「切了订阅还要慢几秒」的主因。
      */
+    /**
+     * 预取的进度回调。所有回调都在主线程，可以直接更新界面。
+     */
+    public interface PrefetchCallback {
+        /** 阶段变化，例如「正在下载订阅配置…」 */
+        void onPrefetchProgress(String stage);
+
+        /**
+         * 预取结束。success=false 时 message 是失败原因；
+         * success=true 但 message 非空，表示「配置可用，但有需要提示的细节」。
+         */
+        void onPrefetchDone(boolean success, String message);
+    }
+
+    /** 预取回调统一回到主线程，调用方不必自己切 */
+    private static final android.os.Handler PREFETCH_MAIN =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
     public void prefetchConfig(final String apiUrl) {
-        if (TextUtils.isEmpty(apiUrl)) return;
-        if (apiUrl.startsWith("assets://") || apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
-            return; // 本地/内置配置，没有下载成本
+        prefetchConfig(apiUrl, null);
+    }
+
+    public void prefetchConfig(final String apiUrl, final PrefetchCallback callback) {
+        if (TextUtils.isEmpty(apiUrl)) {
+            notifyPrefetchDone(callback, false, "订阅地址为空");
+            return;
         }
+        if (apiUrl.startsWith("assets://") || apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
+            notifyPrefetchDone(callback, true, "本地订阅无需下载"); // 本地/内置配置，没有下载成本
+            return;
+        }
+        notifyPrefetchProgress(callback, "正在下载订阅配置…");
         // 调用方是订阅列表的点击回调（主线程）：磁盘读写、md5、json 解析一律挪到后台
         jarLoadExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                doPrefetchConfig(apiUrl);
+                doPrefetchConfig(apiUrl, callback);
             }
         });
     }
 
-    private void doPrefetchConfig(String apiUrl) {
+    private static void notifyPrefetchProgress(final PrefetchCallback callback, final String stage) {
+        if (callback == null) return;
+        PREFETCH_MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    callback.onPrefetchProgress(stage);
+                } catch (Throwable ignore) {
+                }
+            }
+        });
+    }
+
+    private static void notifyPrefetchDone(final PrefetchCallback callback, final boolean success,
+                                           final String message) {
+        if (callback == null) return;
+        PREFETCH_MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    callback.onPrefetchDone(success, message);
+                } catch (Throwable ignore) {
+                }
+            }
+        });
+    }
+
+    private void doPrefetchConfig(final String apiUrl, final PrefetchCallback callback) {
         final String cacheName = MD5.encode(apiUrl);
         final File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName);
         final File meta = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName + ".meta");
         if (cache.exists() && cache.length() > 0) {
             // 配置已经缓存过（以前用过这个订阅），那就只预热它依赖的 jar
-            prefetchSpiderJar(readTextFile(cache));
+            notifyPrefetchProgress(callback, "已有本地缓存，正在准备爬虫…");
+            prefetchSpiderJar(readTextFile(cache), callback);
             return;
         }
         String[] resolved = resolveConfigUrl(apiUrl);
@@ -372,12 +427,17 @@ public class ApiConfig {
                     public void onSuccess(Response<String> response) {
                         try {
                             String json = response.body();
-                            if (TextUtils.isEmpty(json)) return;
+                            if (TextUtils.isEmpty(json)) {
+                                notifyPrefetchDone(callback, false, "订阅内容为空");
+                                return;
+                            }
                             writeConfigCache(cache, json);
                             writeCacheMeta(meta, MD5.string2MD5(json), System.currentTimeMillis());
-                            prefetchSpiderJar(json);
+                            notifyPrefetchProgress(callback, "配置已下载，正在准备爬虫…");
+                            prefetchSpiderJar(json, callback);
                         } catch (Throwable th) {
                             th.printStackTrace();
+                            notifyPrefetchDone(callback, false, "订阅解析失败");
                         }
                     }
 
@@ -385,6 +445,12 @@ public class ApiConfig {
                     public void onError(Response<String> response) {
                         super.onError(response);
                         // 预取失败无所谓：回到首页后正式加载会再试一次
+                        String msg = "网络请求失败";
+                        try {
+                            if (response != null && response.code() > 0) msg = "HTTP " + response.code();
+                        } catch (Throwable ignore) {
+                        }
+                        notifyPrefetchDone(callback, false, msg);
                     }
 
                     @Override
@@ -408,17 +474,33 @@ public class ApiConfig {
      * 所以回到首页时加载这一步直接命中缓存，省掉一次几 MB 的下载。
      * 下载同样先落临时文件再改名，成功与否都不影响正式流程。
      */
-    private void prefetchSpiderJar(String configJson) {
-        if (TextUtils.isEmpty(configJson)) return;
+    private void prefetchSpiderJar(String configJson, final PrefetchCallback callback) {
+        if (TextUtils.isEmpty(configJson)) {
+            notifyPrefetchDone(callback, true, "");
+            return;
+        }
         try {
             JsonObject info = new Gson().fromJson(configJson, JsonObject.class);
-            if (info == null) return;
+            if (info == null) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             String spiderStr = DefaultConfig.safeJsonString(info, "spider", "");
-            if (TextUtils.isEmpty(spiderStr)) return;
+            if (TextUtils.isEmpty(spiderStr)) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             String jarUrl = spiderStr.split(";md5;")[0].trim();
-            if (!jarUrl.startsWith("http")) return; // img+/空地址交给正式加载逻辑处理
+            if (!jarUrl.startsWith("http")) { // img+/空地址交给正式加载逻辑处理
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             final File jar = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
-            if (jar.exists() && jar.length() > 0) return;
+            if (jar.exists() && jar.length() > 0) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
+            notifyPrefetchProgress(callback, "正在下载爬虫程序…");
             final File tmp = new File(jar.getAbsolutePath() + ".prefetch.tmp");
             OkGo.<File>get(jarUrl)
                     .headers("User-Agent", userAgent)
@@ -445,19 +527,24 @@ public class ApiConfig {
                         @Override
                         public void onSuccess(Response<File> response) {
                             File f = response.body();
-                            if (f == null || !f.exists() || f.length() <= 0) return;
-                            if (jar.exists()) jar.delete();
-                            if (!f.renameTo(jar)) f.delete();
+                            if (f != null && f.exists() && f.length() > 0) {
+                                if (jar.exists()) jar.delete();
+                                if (!f.renameTo(jar)) f.delete();
+                            }
+                            notifyPrefetchDone(callback, true, "");
                         }
 
                         @Override
                         public void onError(Response<File> response) {
                             super.onError(response);
                             if (tmp.exists()) tmp.delete();
+                            // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
+                            notifyPrefetchDone(callback, true, "爬虫下载失败，首次加载时会重试");
                         }
                     });
         } catch (Throwable th) {
             th.printStackTrace();
+            notifyPrefetchDone(callback, true, "");
         }
     }
 

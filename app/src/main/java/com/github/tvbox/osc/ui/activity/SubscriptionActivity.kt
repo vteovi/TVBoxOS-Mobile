@@ -3,9 +3,12 @@ package com.github.tvbox.osc.ui.activity
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.View
+import androidx.core.content.ContextCompat
 import com.blankj.utilcode.util.ClipboardUtils
 import com.blankj.utilcode.util.LogUtils
 import com.blankj.utilcode.util.ToastUtils
@@ -53,6 +56,12 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     private var destinationAfterFinish: Int? = null
     private var pendingLocalChecked = false
     private val checker = SubscriptionChecker.get()
+
+    /** 订阅加载进度：只做非阻塞提示，加载期间列表照常操作 */
+    private val loadHandler = Handler(Looper.getMainLooper())
+    private val hideLoadStatusTask = Runnable { clearLoadStatus() }
+    private var loadRound = 0
+    private var loadingUrl: String? = null
 
     override fun init() {
 
@@ -144,10 +153,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                     subscription.setChecked(true)
                     if (mSelectedUrl != subscription.url) {
                         mSelectedUrl = subscription.url
-                        // 选中就开始在后台下载这份订阅的配置与爬虫 jar。
+                        // 选中就开始在后台下载这份订阅的配置与爬虫 jar（带非阻塞进度提示）。
                         // 等用户从订阅页回到首页时，配置和 jar 已经在本地，
                         // 省掉「切了订阅还要等几秒」里最大的一块等待。
-                        ApiConfig.get().prefetchConfig(subscription.url)
+                        startSubscriptionPrefetch(subscription)
                     }
                 } else {
                     subscription.setChecked(false)
@@ -408,12 +417,80 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 }
             }
             mSelectedUrl = normalizedUrl
-            mSubscriptions.add(Subscription(name, normalizedUrl).setChecked(true))
-            ApiConfig.get().prefetchConfig(normalizedUrl)
+            val added = Subscription(name, normalizedUrl).setChecked(true)
+            mSubscriptions.add(added)
+            startSubscriptionPrefetch(added)
         } else {
             mSubscriptions.add(Subscription(name, normalizedUrl).setChecked(false))
         }
         return true
+    }
+
+    /**
+     * 切到某个订阅后开始预取它的配置与爬虫，并给一条非阻塞的进度提示。
+     *
+     * 不用弹窗：进度只占标题栏下面一条，加载期间列表照常能滚动、能点别的订阅，
+     * 也能继续检测订阅。再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。
+     */
+    private fun startSubscriptionPrefetch(subscription: Subscription) {
+        val url = subscription.url ?: return
+        val round = ++loadRound
+        if (!isRemoteSubscription(url)) {
+            // 本地/内置订阅没有下载成本，不需要进度提示
+            loadingUrl = null
+            mSubscriptionAdapter.setLoadingUrl(null)
+            clearLoadStatus()
+            return
+        }
+        loadingUrl = url
+        mSubscriptionAdapter.setLoadingUrl(url)
+        mSubscriptionAdapter.notifyDataSetChanged()
+        showLoadStatus("正在加载「${displayName(subscription)}」…", true)
+        ApiConfig.get().prefetchConfig(url, object : ApiConfig.PrefetchCallback {
+            override fun onPrefetchProgress(stage: String) {
+                if (round != loadRound) return
+                showLoadStatus("「${displayName(subscription)}」$stage", true)
+            }
+
+            override fun onPrefetchDone(success: Boolean, message: String) {
+                if (round != loadRound) return
+                loadingUrl = null
+                mSubscriptionAdapter.setLoadingUrl(null)
+                mSubscriptionAdapter.notifyDataSetChanged()
+                if (success) {
+                    val detail = if (TextUtils.isEmpty(message)) "" else "（$message）"
+                    showLoadStatus("「${displayName(subscription)}」已加载完成$detail", false)
+                } else {
+                    showLoadStatus("「${displayName(subscription)}」加载失败：$message", false, true)
+                }
+            }
+        })
+    }
+
+    /** 刷新标题栏下方的加载状态条（running=true 显示滚动进度条，false 显示结果后自动收起） */
+    private fun showLoadStatus(text: String, running: Boolean, error: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        loadHandler.removeCallbacks(hideLoadStatusTask)
+        mBinding.llLoadStatus.visibility = View.VISIBLE
+        mBinding.pbLoad.visibility = if (running) View.VISIBLE else View.GONE
+        mBinding.tvLoadStatus.text = text
+        val colorRes = when {
+            error -> R.color.red
+            running -> R.color.text_sub_foreground
+            else -> R.color.check_ok
+        }
+        mBinding.tvLoadStatus.setTextColor(ContextCompat.getColor(this, colorRes))
+        if (!running) {
+            // 结束那一句只停留几秒，别一直占位置；失败提示多留一会儿便于看清原因
+            loadHandler.postDelayed(hideLoadStatusTask, if (error) 6000 else 2500)
+        }
+    }
+
+    private fun clearLoadStatus() {
+        loadHandler.removeCallbacks(hideLoadStatusTask)
+        if (isFinishing || isDestroyed) return
+        mBinding.llLoadStatus.visibility = View.GONE
+        mBinding.pbLoad.visibility = View.GONE
     }
 
     /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
@@ -908,6 +985,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
+        loadHandler.removeCallbacksAndMessages(null)
         // 检测请求不打 tag、也不在这里取消：离开页面后它还要继续跑完
     }
 }

@@ -23,8 +23,18 @@ import java.util.Comparator;
 import java.util.List;
 
 public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseViewHolder> {
+    /**
+     * 正在切换/预取的那条订阅地址。行内状态优先显示「正在加载…」，
+     * 免得被上一轮的检测结果盖住，看不出当前到底在加载哪一个。
+     */
+    private String loadingUrl;
+
     public SubscriptionAdapter() {
         super(R.layout.item_subscription);
+    }
+
+    public void setLoadingUrl(String url) {
+        this.loadingUrl = url;
     }
 
     @Override
@@ -39,7 +49,13 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
             helper.addOnClickListener(R.id.iv_del);
         }
         TextView tvStatus = helper.getView(R.id.tv_status);
-        applyCheckStatus(tvStatus, item.getUrl());
+        if (loadingUrl != null && loadingUrl.equals(item.getUrl())) {
+            tvStatus.setVisibility(View.VISIBLE);
+            tvStatus.setText("正在加载…");
+            tvStatus.setTextColor(ContextCompat.getColor(tvStatus.getContext(), R.color.colorPrimary));
+        } else {
+            applyCheckStatus(tvStatus, item.getUrl());
+        }
     }
 
     /**

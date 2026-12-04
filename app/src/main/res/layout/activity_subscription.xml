@@ -47,6 +47,41 @@
             android:padding="5dp"
             android:src="@drawable/ic_check_circle" />
     </com.hjq.bar.TitleBar>
+    <!-- 切换订阅时的加载进度：非阻塞提示，进度条只占标题栏下面一条，列表照常可以操作 -->
+    <LinearLayout
+        android:id="@+id/ll_load_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="10dp"
+        android:layout_marginLeft="10dp"
+        android:layout_marginTop="2dp"
+        android:layout_marginEnd="10dp"
+        android:layout_marginRight="10dp"
+        android:orientation="vertical"
+        android:visibility="gone"
+        tools:visibility="visible">
+
+        <ProgressBar
+            android:id="@+id/pb_load"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="3dp"
+            android:indeterminate="true"
+            android:indeterminateTint="@color/colorPrimary"
+            android:progressTint="@color/colorPrimary" />
+
+        <TextView
+            android:id="@+id/tv_load_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:textColor="@color/text_sub_foreground"
+            android:textSize="12sp"
+            tools:text="正在加载「欧歌」：正在下载订阅配置…" />
+    </LinearLayout>
+
     <LinearLayout
         android:id="@+id/ll_check_status"
         android:layout_width="match_parent"
