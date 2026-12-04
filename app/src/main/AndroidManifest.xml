@@ -87,6 +87,10 @@
             android:name=".ui.activity.SettingActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity
+            android:name=".ui.activity.DeviceSyncActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".ui.activity.HistoryActivity"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity

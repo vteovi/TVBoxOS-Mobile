@@ -18,7 +18,6 @@ import com.github.tvbox.osc.databinding.ActivitySettingBinding
 import com.github.tvbox.osc.ui.adapter.SelectDialogAdapter
 import com.github.tvbox.osc.ui.adapter.SelectDialogAdapter.SelectDialogInterface
 import com.github.tvbox.osc.ui.dialog.BackupDialog
-import com.github.tvbox.osc.ui.dialog.DeviceSyncDialog
 import com.github.tvbox.osc.ui.dialog.LiveApiDialog
 import com.github.tvbox.osc.ui.dialog.ResetAppDialog
 import com.github.tvbox.osc.ui.dialog.SelectDialog
@@ -282,7 +281,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
 
         mBinding.llDeviceSync.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
-            DeviceSyncDialog(this@SettingActivity).show()
+            jumpActivity(DeviceSyncActivity::class.java)
         }
 
         mBinding.llDns.setOnClickListener { v: View? ->

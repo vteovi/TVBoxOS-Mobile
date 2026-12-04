@@ -1,16 +1,14 @@
-package com.github.tvbox.osc.ui.dialog;
+package com.github.tvbox.osc.ui.activity;
 
 import android.content.Context;
-import android.graphics.Color;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -18,26 +16,30 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import androidx.annotation.NonNull;
-
 import com.blankj.utilcode.util.AppUtils;
 import com.blankj.utilcode.util.SizeUtils;
 import com.blankj.utilcode.util.ToastUtils;
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.base.BaseActivity;
 import com.github.tvbox.osc.util.BackupManager;
 import com.github.tvbox.osc.util.LanSyncManager;
+import com.github.tvbox.osc.util.Utils;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.lxj.xpopup.XPopup;
+import com.lxj.xpopup.interfaces.OnConfirmListener;
 
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 
 /**
- * 设备同步（局域网搬配置）。
+ * 设备同步（局域网搬配置）—— 独立页面版。
+ *
+ * 原来是弹窗，内容一多就得在一个小窗口里滚，输入 IP 时键盘还会把内容顶掉；
+ * 改成页面后有标题栏可返回、内容区更大，共享期间自动保持屏幕常亮。
  *
  * 交互照 ZY-Player 的设备同步页做：
  * - 「开启共享」：勾选要共享的类别 → 起 HTTP 服务 + 组播广播自身，实时导出当前数据；
@@ -47,7 +49,7 @@ import java.util.Set;
  * 默认合并：收藏/历史按 updateTime 取较新的一条，订阅源只追加本机没有的条目，
  * 本机正在用的影视源保持不变；勾选「覆盖本机数据」才是换机时的整表覆盖。
  */
-public class DeviceSyncDialog extends BaseDialog {
+public class DeviceSyncActivity extends BaseActivity {
 
     /** 与布局里 chip 的顺序一一对应 */
     private static final String[] SCOPE_KEYS = {
@@ -58,13 +60,13 @@ public class DeviceSyncDialog extends BaseDialog {
     };
     private static final String[] SCOPE_LABELS = {"订阅源", "App 配置", "收藏", "历史记录"};
 
-    private final Context mContext;
     private final LanSyncManager mSync = new LanSyncManager();
     private final Handler mMain = new Handler(Looper.getMainLooper());
 
     private final Set<String> shareScopes = new LinkedHashSet<>(Arrays.asList(SCOPE_KEYS));
     private final Set<String> pullScopes = new LinkedHashSet<>(Arrays.asList(SCOPE_KEYS));
 
+    private LinearLayout contentWrap;
     private TextView tabShare;
     private TextView tabPull;
     private ScrollView scrollBody;
@@ -105,37 +107,23 @@ public class DeviceSyncDialog extends BaseDialog {
     private long lastProgressAt = 0L;
     private String selectedDevice = null;
 
-    public DeviceSyncDialog(@NonNull Context context) {
-        super(context);
-        mContext = context;
-        setContentView(R.layout.dialog_device_sync);
+    @Override
+    protected int getLayoutResID() {
+        return R.layout.activity_device_sync;
+    }
+
+    @Override
+    protected void init() {
         bindViews();
+        shrinkContentOnTablet();
         setupTabs();
         setupScopes();
         setupActions();
         selectTab(true);
     }
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        // 内容比较多：做成"居中偏下的高弹窗"，比原来那条窄底栏好用
-        Window window = getWindow();
-        if (window != null) {
-            DisplayMetrics dm = getContext().getResources().getDisplayMetrics();
-            int width = (int) Math.min(dm.widthPixels * 0.94f, SizeUtils.dp2px(640));
-            int height = (int) Math.min(dm.heightPixels * 0.88f, SizeUtils.dp2px(780));
-            WindowManager.LayoutParams lp = window.getAttributes();
-            lp.width = width;
-            lp.height = height;
-            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            window.setAttributes(lp);
-            // 输入 IP 时键盘弹起，窗口跟着缩，里面的 ScrollView 才滚得动
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        }
-    }
-
     private void bindViews() {
+        contentWrap = findViewById(R.id.contentWrap);
         tabShare = findViewById(R.id.tabShare);
         tabPull = findViewById(R.id.tabPull);
         scrollBody = findViewById(R.id.scrollBody);
@@ -180,12 +168,27 @@ public class DeviceSyncDialog extends BaseDialog {
         btnRelaunch = findViewById(R.id.btnRelaunch);
     }
 
+    /** 平板 / 大屏上把内容收窄居中，避免一行文字横跨整块屏幕 */
+    private void shrinkContentOnTablet() {
+        if (!Utils.isTablet(this)) {
+            return;
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int width = (int) Math.min(dm.widthPixels * 0.82f, SizeUtils.dp2px(680));
+        ViewGroup.LayoutParams raw = contentWrap.getLayoutParams();
+        if (raw instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) raw;
+            lp.width = width;
+            lp.gravity = Gravity.CENTER_HORIZONTAL;
+            contentWrap.setLayoutParams(lp);
+        }
+    }
+
     // ============================ 页签 / 类别 ============================
 
     private void setupTabs() {
         tabShare.setOnClickListener(v -> selectTab(true));
         tabPull.setOnClickListener(v -> selectTab(false));
-        findViewById(R.id.btnClose).setOnClickListener(v -> dismiss());
     }
 
     private void selectTab(boolean shareTab) {
@@ -202,6 +205,7 @@ public class DeviceSyncDialog extends BaseDialog {
             // 本机正在共享时不监听：同一个设备既发又收没有意义，还会和广播抢 19528 端口。
             if (mSync.isServerRunning()) {
                 renderDevices(null);
+                tvDeviceEmpty.setVisibility(View.VISIBLE);
                 tvDeviceEmpty.setText("本机正在共享，先点「停止共享」才能接收其他设备的数据。");
             } else {
                 startListening();
@@ -282,10 +286,14 @@ public class DeviceSyncDialog extends BaseDialog {
         mSync.startServer(new LinkedHashSet<>(shareScopes), new LanSyncManager.ServerListener() {
             @Override
             public void onStarted(final String localIp, final int port) {
+                if (!isAlive()) {
+                    return;
+                }
                 sharing = true;
+                updateKeepScreenOn();
                 btnShare.setEnabled(true);
                 btnShare.setText("停止共享");
-                tvShareHint.setText("共享已开启，等待对方连接。同步期间别让屏幕息屏。");
+                tvShareHint.setText("共享已开启，等待对方连接。离开本页会停止共享。");
                 tvShareState.setText("正在共享，等待其他设备连接…");
                 tvShareName.setText("本机名称：" + LanSyncManager.getDeviceName());
                 final String ip = "127.0.0.1".equals(localIp)
@@ -298,12 +306,19 @@ public class DeviceSyncDialog extends BaseDialog {
 
             @Override
             public void onSent(String remoteIp) {
+                if (!isAlive() || !sharing) {
+                    return;
+                }
                 tvShareState.setText("已发送给 " + remoteIp + "，仍在等待其他设备…");
             }
 
             @Override
             public void onError(final String msg) {
+                if (!isAlive()) {
+                    return;
+                }
                 sharing = false;
+                updateKeepScreenOn();
                 btnShare.setEnabled(true);
                 btnShare.setText("开启共享");
                 tvShareHint.setText("开启失败：" + msg + "\n请确认本机已连上 WiFi 后重试。");
@@ -315,11 +330,21 @@ public class DeviceSyncDialog extends BaseDialog {
     private void stopShare() {
         mSync.stopServer();
         sharing = false;
+        updateKeepScreenOn();
         btnShare.setEnabled(true);
         btnShare.setText("开启共享");
         llShareInfo.setVisibility(View.GONE);
         tvShareHint.setText("已停止共享。");
         refreshChips();
+    }
+
+    /** 共享时别让屏幕灭掉：息屏后系统会冻结后台网络，对方会一直等到超时 */
+    private void updateKeepScreenOn() {
+        if (sharing) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     // ============================ 接收端：发现 ============================
@@ -349,7 +374,7 @@ public class DeviceSyncDialog extends BaseDialog {
         mMain.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (isDialogGone()) {
+                if (!isAlive()) {
                     return;
                 }
                 btnRefresh.setEnabled(true);
@@ -360,7 +385,7 @@ public class DeviceSyncDialog extends BaseDialog {
     }
 
     private void renderDevices(List<LanSyncManager.Device> devices) {
-        if (llDevices == null) {
+        if (llDevices == null || !isAlive()) {
             return;
         }
         llDevices.removeAllViews();
@@ -377,7 +402,7 @@ public class DeviceSyncDialog extends BaseDialog {
 
     private View buildDeviceItem(final LanSyncManager.Device device) {
         boolean sel = device.ip.equals(selectedDevice);
-        TextView item = new TextView(mContext);
+        TextView item = new TextView(this);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = SizeUtils.dp2px(8);
@@ -388,30 +413,26 @@ public class DeviceSyncDialog extends BaseDialog {
                 SizeUtils.dp2px(12), SizeUtils.dp2px(9));
         item.setTextSize(12.5f);
         item.setLineSpacing(SizeUtils.dp2px(2), 1f);
-        item.setTextColor(mContext.getResources().getColor(
+        item.setTextColor(getResources().getColor(
                 sel ? R.color.color_FFFFFF : R.color.text_foreground));
         item.setBackgroundResource(sel
                 ? R.drawable.bg_r_common_solid_primary : R.drawable.bg_sync_chip);
         item.setSelected(sel);
         item.setFocusable(true);
-        item.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                selectedDevice = device.ip;
-                etIp.setText(device.ip);
-                etPort.setText(String.valueOf(device.port));
-                renderDevices(mSync.getDevices());
-                hideKeyboard(v);
-            }
+        item.setOnClickListener(v -> {
+            selectedDevice = device.ip;
+            etIp.setText(device.ip);
+            etPort.setText(String.valueOf(device.port));
+            renderDevices(mSync.getDevices());
+            hideKeyboard(v);
         });
         return item;
     }
 
     private void hideKeyboard(View v) {
         try {
-            android.view.inputmethod.InputMethodManager imm =
-                    (android.view.inputmethod.InputMethodManager) mContext
-                            .getSystemService(Context.INPUT_METHOD_SERVICE);
+            InputMethodManager imm =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
                 imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
             }
@@ -440,7 +461,7 @@ public class DeviceSyncDialog extends BaseDialog {
                     mMain.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (isDialogGone()) {
+                            if (!isAlive()) {
                                 return;
                             }
                             btnTest.setEnabled(true);
@@ -453,7 +474,7 @@ public class DeviceSyncDialog extends BaseDialog {
                     mMain.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (isDialogGone()) {
+                            if (!isAlive()) {
                                 return;
                             }
                             btnTest.setEnabled(true);
@@ -516,7 +537,7 @@ public class DeviceSyncDialog extends BaseDialog {
 
                     @Override
                     public void onError(final Throwable error) {
-                        if (isDialogGone()) {
+                        if (!isAlive()) {
                             return;
                         }
                         setSyncing(false);
@@ -536,7 +557,7 @@ public class DeviceSyncDialog extends BaseDialog {
     }
 
     private void importData(JsonObject data, String host, int port) {
-        if (isDialogGone()) {
+        if (!isAlive()) {
             return;
         }
         int incoming = countEntries(data);
@@ -569,7 +590,7 @@ public class DeviceSyncDialog extends BaseDialog {
                                 mMain.post(new Runnable() {
                                     @Override
                                     public void run() {
-                                        if (!syncing || isDialogGone()) {
+                                        if (!syncing || !isAlive()) {
                                             return;
                                         }
                                         tvPhase.setText("正在写入" + labelOf(scope) + " " + done
@@ -596,7 +617,7 @@ public class DeviceSyncDialog extends BaseDialog {
     }
 
     private void onImportDone(BackupManager.ImportResult r) {
-        if (isDialogGone()) {
+        if (!isAlive()) {
             return;
         }
         setSyncing(false);
@@ -679,7 +700,7 @@ public class DeviceSyncDialog extends BaseDialog {
     private void showResult(String text, int colorRes, boolean showRestart) {
         llResult.setVisibility(View.VISIBLE);
         tvResult.setText(text);
-        tvResult.setTextColor(mContext.getResources().getColor(colorRes));
+        tvResult.setTextColor(getResources().getColor(colorRes));
         btnRelaunch.setVisibility(showRestart ? View.VISIBLE : View.GONE);
         scrollBody.post(new Runnable() {
             @Override
@@ -741,12 +762,74 @@ public class DeviceSyncDialog extends BaseDialog {
         return n;
     }
 
-    private boolean isDialogGone() {
-        return !isShowing();
+    private boolean isAlive() {
+        return !isFinishing() && !isDestroyed();
+    }
+
+    /** 页签切换/页面切走时都要重新开始监听，所以这里记住当前是不是「连接同步」页签 */
+    private boolean isPullTab() {
+        return panePull != null && panePull.getVisibility() == View.VISIBLE;
     }
 
     @Override
-    public void dismiss() {
+    protected void onResume() {
+        super.onResume();
+        // 从后台回来（或从别的应用切回来）时，组播监听已经在 onStop 停了，这里补上。
+        // 后台期间可能有设备下线，先把列表清掉，免得点到一个已经不可用的地址上。
+        if (!sharing && !syncing && isPullTab() && !mSync.isListening()) {
+            renderDevices(null);
+            tvDeviceEmpty.setText("正在查找局域网内的设备…");
+            startListening();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // 页面不可见就没必要一直收组播：同步过程中除外（同步走 HTTP，与监听无关，但别打断界面状态）
+        if (!syncing) {
+            mSync.stopListening();
+        }
+    }
+
+    /** 标题栏返回键也走「正在同步/共享」的确认，别让用户点一下就静默中断 */
+    @Override
+    public void onLeftClick(com.hjq.bar.TitleBar titleBar) {
+        onBackPressed();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (syncing) {
+            new XPopup.Builder(this)
+                    .asConfirm("正在同步", "返回会中断本次同步，已经写入的部分会保留。确定离开？",
+                            new OnConfirmListener() {
+                                @Override
+                                public void onConfirm() {
+                                    requestCancel();
+                                    finish();
+                                }
+                            })
+                    .show();
+            return;
+        }
+        if (sharing) {
+            new XPopup.Builder(this)
+                    .asConfirm("正在共享", "返回会停止本机的共享服务，对方将无法继续拉取数据。确定离开？",
+                            new OnConfirmListener() {
+                                @Override
+                                public void onConfirm() {
+                                    finish();
+                                }
+                            })
+                    .show();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
         cancelRequested = true;
         if (currentTask != null) {
             currentTask.cancel();
@@ -756,6 +839,8 @@ public class DeviceSyncDialog extends BaseDialog {
         mSync.stopListening();
         sharing = false;
         syncing = false;
-        super.dismiss();
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        mMain.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 }
