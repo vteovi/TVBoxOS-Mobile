@@ -11,7 +11,9 @@ import androidx.annotation.Nullable;
 import androidx.lifecycle.Observer;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.StaggeredGridLayoutManager;
 
 import com.blankj.utilcode.util.GsonUtils;
 import com.blankj.utilcode.util.LogUtils;
@@ -32,6 +34,7 @@ import com.github.tvbox.osc.ui.tv.widget.LoadMoreView;
 import com.github.tvbox.osc.util.FastClickCheckUtil;
 import com.github.tvbox.osc.util.Utils;
 import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.PosterStyleHelper;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
 import com.google.gson.reflect.TypeToken;
 import com.orhanobut.hawk.Hawk;
@@ -189,7 +192,8 @@ public class GridFragment extends BaseLazyFragment {
             mGridView = v3;
             mGridView.setVisibility(View.VISIBLE);
         }
-        mGridView.setHasFixedSize(true);
+        // 瀑布流卡片高度随图片变化，不能固定尺寸（固定后图片加载完不会重新测量，高度会错乱）
+        mGridView.setHasFixedSize(!PosterStyleHelper.isWaterfall());
         // 大屏一屏可见十几张卡片：适度加大 item 缓存（默认 2 个不够用），
         // 但不宜过大——缓存里每个 view 都带着一张已解码的海报，太多会推高内存触发频繁 GC。
         int spanCount = Utils.getPosterSpanCount(this.mContext);
@@ -218,7 +222,38 @@ public class GridFragment extends BaseLazyFragment {
     private void applyGridLayoutManager() {
         if (mGridView == null) return;
         int spanCount = Utils.getPosterSpanCount(this.mContext);
-        mGridView.setLayoutManager(new V7GridLayoutManager(this.mContext, spanCount));
+        mGridView.setHasFixedSize(!PosterStyleHelper.isWaterfall());
+        if (PosterStyleHelper.isWaterfall()) {
+            // 瀑布流：卡片高度不固定，必须用 StaggeredGridLayoutManager。
+            // 用默认的 gap 策略：图片加载完高度变化时自动把后续卡片上移填缝，避免出现大片空隙
+            StaggeredGridLayoutManager staggered =
+                    new StaggeredGridLayoutManager(Math.max(1, spanCount),
+                            StaggeredGridLayoutManager.VERTICAL);
+            mGridView.setLayoutManager(staggered);
+        } else {
+            mGridView.setLayoutManager(new V7GridLayoutManager(this.mContext, spanCount));
+        }
+    }
+
+    /**
+     * 海报样式切换后刷新：网格/瀑布流的 LayoutManager 类型不同，必须重建，再让适配器按新样式重绑一次。
+     */
+    public void refreshPosterStyle() {
+        if (mGridView == null || gridAdapter == null) return;
+        int firstVisible = 0;
+        RecyclerView.LayoutManager old = mGridView.getLayoutManager();
+        if (old instanceof LinearLayoutManager) {
+            int pos = ((LinearLayoutManager) old).findFirstVisibleItemPosition();
+            if (pos > 0) firstVisible = pos;
+        }
+        applyGridLayoutManager();
+        gridAdapter.notifyDataSetChanged();
+        if (firstVisible > 0) {
+            RecyclerView.LayoutManager now = mGridView.getLayoutManager();
+            if (now instanceof LinearLayoutManager) {
+                ((LinearLayoutManager) now).scrollToPositionWithOffset(firstVisible, 0);
+            }
+        }
     }
 
     private void initView() {

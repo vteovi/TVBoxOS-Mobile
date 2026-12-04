@@ -72,6 +72,19 @@
             android:drawableTint="@color/text_sub_foreground"
             android:drawableRight="@drawable/ic_search_18" />
 
+        <!-- 视图切换：点按循环切换海报样式（竖向/横向/瀑布流），长按选海报尺寸。由设置控制显示 -->
+        <ImageView
+            android:id="@+id/iv_view_switch"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_search_box"
+            android:padding="8dp"
+            android:scaleType="fitCenter"
+            android:contentDescription="切换海报样式"
+            android:visibility="gone"
+            android:src="@drawable/ic_poster_portrait"
+            app:tint="@color/text_sub_foreground" />
+
     </LinearLayout>
 
     <LinearLayout

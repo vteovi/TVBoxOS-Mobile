@@ -1,19 +1,25 @@
 package com.github.tvbox.osc.ui.adapter;
 
 import android.content.Context;
+import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.TextView;
+
+import androidx.recyclerview.widget.StaggeredGridLayoutManager;
 
 import com.chad.library.adapter.base.BaseQuickAdapter;
 import com.chad.library.adapter.base.BaseViewHolder;
 import com.github.tvbox.osc.R;
 import com.github.tvbox.osc.bean.Movie;
+import com.github.tvbox.osc.ui.widget.PosterCardLayout;
+import com.github.tvbox.osc.ui.widget.PosterImageView;
 import com.github.tvbox.osc.util.DefaultConfig;
-import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.PosterStyleHelper;
 import com.github.tvbox.osc.util.Utils;
-import com.orhanobut.hawk.Hawk;
+import com.squareup.picasso.Callback;
 import com.squareup.picasso.Picasso;
 
 import java.util.ArrayList;
@@ -52,9 +58,14 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
         int span = Math.max(1, Utils.getPosterSpanCount(context));
         int screenW = context.getResources().getDisplayMetrics().widthPixels;
         int w = Math.max(1, screenW / span);
-        boolean landscape = Hawk.get(HawkConfig.LANDSCAPE_CARD, false);
         sDecodeW = w;
-        sDecodeH = landscape ? Math.max(1, w * 9 / 16) : Math.max(1, w * 3 / 2);
+        if (PosterStyleHelper.isWaterfall()) {
+            // 瀑布流只约束宽度，高度留给图片原始比例（resize 时传 0 表示不限制）
+            sDecodeH = 0;
+        } else {
+            sDecodeH = PosterStyleHelper.isLandscape()
+                    ? Math.max(1, w * 9 / 16) : Math.max(1, w * 3 / 2);
+        }
     }
 
     /**
@@ -63,6 +74,54 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
     public static void resetDecodeSize() {
         sDecodeW = 0;
         sDecodeH = 0;
+    }
+
+    /**
+     * 瀑布流：按原始比例显示海报（不裁切）。
+     *
+     * <p>宽度只约束到列宽，高度交给原图比例；已知比例的地址直接用缓存提前定高，
+     * 首次加载完成后把比例记下来，滑动回来就不会再跳。
+     */
+    private void bindWaterfall(PosterImageView ivThumb, String pic) {
+        float ratio = PosterStyleHelper.getCachedRatio(pic);
+        ivThumb.applyWaterfall(true, ratio);
+        Picasso.get()
+                .load(pic)
+                .resize(Math.max(1, sDecodeW), 0)
+                .onlyScaleDown()
+                .noFade()
+                .placeholder(R.drawable.img_loading_placeholder)
+                .error(R.drawable.img_loading_placeholder)
+                .into(ivThumb, new Callback() {
+                    @Override
+                    public void onSuccess() {
+                        // 复用后地址可能已经变了，回调里必须再确认一次
+                        if (!pic.equals(ivThumb.getTag(TAG_PIC_URL))) return;
+                        Drawable d = ivThumb.getDrawable();
+                        if (d == null || d.getIntrinsicWidth() <= 0) return;
+                        float real = (float) d.getIntrinsicHeight() / d.getIntrinsicWidth();
+                        PosterStyleHelper.putCachedRatio(pic, real);
+                        ivThumb.setWaterfallRatio(real);
+                    }
+
+                    @Override
+                    public void onError(Exception e) {
+                    }
+                });
+    }
+
+    /**
+     * 瀑布流的「加载更多」footer 要占满整行，否则只会挤在某一列下面。
+     * StaggeredGridLayoutManager 不支持 spanSizeLookup，只能在这里按位置 setFullSpan。
+     */
+    @Override
+    public void onBindViewHolder(BaseViewHolder holder, int position) {
+        super.onBindViewHolder(holder, position);
+        ViewGroup.LayoutParams lp = holder.itemView.getLayoutParams();
+        if (lp instanceof StaggeredGridLayoutManager.LayoutParams) {
+            ((StaggeredGridLayoutManager.LayoutParams) lp)
+                    .setFullSpan(position >= getData().size());
+        }
     }
 
     @Override
@@ -85,6 +144,15 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
         helper.setText(R.id.tvName, item.name);
 
         ImageView ivThumb = helper.getView(R.id.ivThumb);
+        PosterImageView posterIv = helper.getView(R.id.ivThumb);
+        PosterCardLayout card = helper.getView(R.id.posterCard);
+        // 瀑布流：卡片不再按固定比例定高，改由图片原始比例决定（不裁切）
+        boolean waterfall = PosterStyleHelper.isWaterfall();
+        card.setRatioDisabled(waterfall);
+        if (!waterfall) {
+            posterIv.applyWaterfall(false, 0f);
+        }
+
         if (!TextUtils.isEmpty(item.pic)) {
             item.pic = item.pic.trim();
             String pic = DefaultConfig.checkReplaceProxy(item.pic);
@@ -92,24 +160,34 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
             if (!pic.equals(ivThumb.getTag(TAG_PIC_URL))) {
                 ivThumb.setTag(TAG_PIC_URL, pic);
                 ensureDecodeSize(ivThumb.getContext());
-                //由于部分电视机使用glide报错
-                Picasso.get()
-                        .load(pic)
-                        // 按估算的显示尺寸解码，避免整张高分辨率原图解码占内存；
-                        // onlyScaleDown 很关键：原图本来就比显示尺寸小时保持原样，
-                        // 否则 resize 会把小图放大解码（大屏少列数时单张能涨到 4MB），反而更吃内存
-                        .resize(sDecodeW, sDecodeH)
-                        .onlyScaleDown()
-                        .centerCrop()
-                        // 关掉 Picasso 默认的 200ms 淡入：一屏十几张海报同时做 alpha 混合动画，
-                        // 滑动时每帧都要额外合成，正是“图片刚加载出来那一刻掉帧”的来源之一
-                        .noFade()
-                        .placeholder(R.drawable.img_loading_placeholder)
-                        .error(R.drawable.img_loading_placeholder)
-                        .into(ivThumb);
+                if (waterfall) {
+                    bindWaterfall(posterIv, pic);
+                } else {
+                    //由于部分电视机使用glide报错
+                    Picasso.get()
+                            .load(pic)
+                            // 按估算的显示尺寸解码，避免整张高分辨率原图解码占内存；
+                            // onlyScaleDown 很关键：原图本来就比显示尺寸小时保持原样，
+                            // 否则 resize 会把小图放大解码（大屏少列数时单张能涨到 4MB），反而更吃内存
+                            .resize(sDecodeW, sDecodeH)
+                            .onlyScaleDown()
+                            .centerCrop()
+                            // 关掉 Picasso 默认的 200ms 淡入：一屏十几张海报同时做 alpha 混合动画，
+                            // 滑动时每帧都要额外合成，正是“图片刚加载出来那一刻掉帧”的来源之一
+                            .noFade()
+                            .placeholder(R.drawable.img_loading_placeholder)
+                            .error(R.drawable.img_loading_placeholder)
+                            .into(ivThumb);
+                }
+            } else if (waterfall) {
+                // 复用到同一张图：比例沿用缓存，避免高度闪一下
+                posterIv.applyWaterfall(true, PosterStyleHelper.getCachedRatio(pic));
             }
         } else {
             ivThumb.setTag(TAG_PIC_URL, null);
+            if (waterfall) {
+                posterIv.applyWaterfall(true, 1.5f);
+            }
             ivThumb.setImageResource(R.drawable.img_loading_placeholder);
         }
     }

@@ -118,7 +118,7 @@
 
 
                 <LinearLayout
-                    android:id="@+id/llLandscapeCard"
+                    android:id="@+id/llPosterStyle"
                     android:layout_width="match_parent"
                     android:layout_height="@dimen/dp_60"
                     android:layout_weight="1"
@@ -131,7 +131,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="横版海报"
+                        android:text="海报样式"
                         android:textColor="@color/text_foreground"
                         android:textSize="16sp"/>
 
@@ -140,8 +140,61 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1" />
 
+                    <TextView
+                        android:id="@+id/tvPosterStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        tools:text="竖向" />
+
+                    <ImageView
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.75"
+                        android:src="@drawable/icon_pre"
+                        app:tint="@color/text_foreground"/>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/llViewSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_60"
+                    android:layout_weight="1"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="40dp"
+                    android:foreground="?android:selectableItemBackground">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="显示视图切换按钮"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="16sp"/>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="首页搜索框右侧，点按切换海报样式，长按选尺寸"
+                            android:textColor="@color/text_sub_foreground"
+                            android:textSize="11sp"/>
+                    </LinearLayout>
+
+                    <Space
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1" />
+
                     <com.google.android.material.switchmaterial.SwitchMaterial
-                        android:id="@+id/switchLandscapeCard"
+                        android:id="@+id/switchViewSwitch"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:clickable="false"/>

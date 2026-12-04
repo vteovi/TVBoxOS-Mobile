@@ -79,9 +79,17 @@ public class HawkConfig {
      */
     public static final String POSTER_SIZE = "poster_size";
     /**
-     * 横屏时是否使用横版(16:9)卡片
+     * 海报样式：0 竖向(2:3) 1 横向(16:9) 2 瀑布流(原始比例不裁切)。见 {@link PosterStyleHelper}
+     */
+    public static final String POSTER_STYLE = "poster_style";
+    /**
+     * 旧版「横版海报」开关，仅作为 {@link #POSTER_STYLE} 的兼容镜像保留
      */
     public static final String LANDSCAPE_CARD = "landscape_card";
+    /**
+     * 首页搜索框右侧是否显示「视图切换」按钮（默认关闭）
+     */
+    public static final String SHOW_VIEW_SWITCH = "show_view_switch";
 
     /**
      * 播放页是否显示播放信息浮层(网速/播放进度/北京时间)

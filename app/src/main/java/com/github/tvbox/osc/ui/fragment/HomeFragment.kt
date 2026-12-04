@@ -38,6 +38,7 @@ import com.github.tvbox.osc.ui.dialog.SelectDialog
 import com.github.tvbox.osc.ui.dialog.TipDialog
 import com.github.tvbox.osc.util.DefaultConfig
 import com.github.tvbox.osc.util.HawkConfig
+import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.Utils
 import com.github.tvbox.osc.viewmodel.SourceViewModel
 import com.lxj.xpopup.XPopup
@@ -165,6 +166,13 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         mBinding.root.findViewById<View>(R.id.search)?.setOnClickListener {
             jumpActivity(FastSearchActivity::class.java)
         }
+        // 视图切换按钮（设置里开启后才显示）：点按循环切换海报样式，长按选海报尺寸
+        mBinding.ivViewSwitch.setOnClickListener { togglePosterStyle() }
+        mBinding.ivViewSwitch.setOnLongClickListener {
+            showPosterSizeMenu()
+            true
+        }
+        updateViewSwitch()
         setLoadSir(mBinding.contentLayout)
         initViewModel()
         // 先把缓存/占位的分栏画出来，不等接口和蜘蛛。
@@ -554,6 +562,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onResume() {
         super.onResume()
+        // 设置页可能刚改过「显示视图切换按钮」，回到首页时同步一下
+        updateViewSwitch()
         if (firstResume) {
             firstResume = false
             return
@@ -562,6 +572,70 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         if (fragments.isEmpty() && isAdded) {
             mHandler.post { initData() }
             scheduleBlankWatchdog()
+        }
+    }
+
+    /** 按设置显示/隐藏搜索框右侧的视图切换按钮，并同步当前样式的图标 */
+    private fun updateViewSwitch() {
+        val visible = Hawk.get(HawkConfig.SHOW_VIEW_SWITCH, false)
+        mBinding.ivViewSwitch.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            mBinding.ivViewSwitch.setImageResource(
+                PosterStyleHelper.iconRes(PosterStyleHelper.getStyle())
+            )
+        }
+    }
+
+    /** 点按按钮：竖向 → 横向 → 瀑布流 → 竖向 */
+    private fun togglePosterStyle() {
+        val next = PosterStyleHelper.nextStyle(PosterStyleHelper.getStyle())
+        PosterStyleHelper.setStyle(next)
+        updateViewSwitch()
+        applyPosterStyleToFragments()
+        ToastUtils.showShort("海报样式：${PosterStyleHelper.name(next)}")
+    }
+
+    /** 长按按钮：海报尺寸小/中/大（与设置页同一个选项） */
+    private fun showPosterSizeMenu() {
+        val current = Hawk.get(HawkConfig.POSTER_SIZE, 1)
+        val types = ArrayList<Int>()
+        types.add(0)
+        types.add(1)
+        types.add(2)
+        val dialog = SelectDialog<Int>(requireActivity())
+        dialog.setTip("海报尺寸")
+        dialog.setAdapter(object : SelectDialogInterface<Int?> {
+            override fun click(value: Int?, pos: Int) {
+                val size = value ?: 1
+                Hawk.put(HawkConfig.POSTER_SIZE, size)
+                // 列数变了，解码尺寸与网格都要按新布局重算
+                com.github.tvbox.osc.ui.adapter.GridAdapter.resetDecodeSize()
+                applyPosterStyleToFragments()
+            }
+
+            override fun getDisplay(value: Int?): String {
+                return when (value ?: 1) {
+                    0 -> "小"
+                    2 -> "大"
+                    else -> "中"
+                }
+            }
+        }, object : DiffUtil.ItemCallback<Int>() {
+            override fun areItemsTheSame(oldItem: Int, newItem: Int): Boolean {
+                return oldItem == newItem
+            }
+
+            override fun areContentsTheSame(oldItem: Int, newItem: Int): Boolean {
+                return oldItem == newItem
+            }
+        }, types, current)
+        dialog.show()
+    }
+
+    /** 样式/尺寸变了：已创建的分栏重建 LayoutManager 并按新样式重绑 */
+    private fun applyPosterStyleToFragments() {
+        for (f in fragments) {
+            if (f is GridFragment) f.refreshPosterStyle()
         }
     }
 

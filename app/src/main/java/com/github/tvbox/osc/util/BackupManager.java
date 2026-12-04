@@ -105,6 +105,8 @@ public class BackupManager {
             HawkConfig.WALLPAPER_HISTORY,
             HawkConfig.HISTORY_SEARCH,
             HawkConfig.POSTER_SIZE,
+            HawkConfig.POSTER_STYLE,
+            HawkConfig.SHOW_VIEW_SWITCH,
             HawkConfig.LANDSCAPE_CARD,
             HawkConfig.SEARCH_CARD_MODE,
             HawkConfig.SHOW_PREVIEW,

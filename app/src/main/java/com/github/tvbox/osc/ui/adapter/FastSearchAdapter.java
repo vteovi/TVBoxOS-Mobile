@@ -1,5 +1,6 @@
 package com.github.tvbox.osc.ui.adapter;
 
+import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
 import android.view.View;
 import android.view.ViewGroup;
@@ -13,10 +14,12 @@ import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.SourceBean;
 import com.github.tvbox.osc.picasso.RoundTransformation;
+import com.github.tvbox.osc.ui.widget.PosterCardLayout;
+import com.github.tvbox.osc.ui.widget.PosterImageView;
 import com.github.tvbox.osc.util.DefaultConfig;
-import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.MD5;
-import com.orhanobut.hawk.Hawk;
+import com.github.tvbox.osc.util.PosterStyleHelper;
+import com.squareup.picasso.Callback;
 import com.squareup.picasso.Picasso;
 
 import java.util.ArrayList;
@@ -56,8 +59,8 @@ public class FastSearchAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHol
     /**
      * 是否在列表模式里用横版（16:9）缩略图。
      *
-     * 与卡片模式共用同一个设置项 {@link HawkConfig#LANDSCAPE_CARD}，保证两种显示方式下
-     * 海报比例一致。搜索页每次进入都会重建适配器，所以构造时读一次即可。
+     * 与卡片模式共用同一个海报样式设置（{@link PosterStyleHelper}），保证两种显示方式下
+     * 海报比例一致。瀑布流在列表模式下没有意义，退回竖版缩略图。
      */
     private final boolean landscapeCard;
 
@@ -65,7 +68,7 @@ public class FastSearchAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHol
         // 传 0 表示不使用单一布局，具体布局在 onCreateDefViewHolder 里按 viewType 决定
         super(0, new ArrayList<>());
         this.cardMode = cardMode;
-        this.landscapeCard = Hawk.get(HawkConfig.LANDSCAPE_CARD, false);
+        this.landscapeCard = PosterStyleHelper.isLandscape();
     }
 
     public boolean isCardMode() {
@@ -153,6 +156,36 @@ public class FastSearchAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHol
         }
     }
 
+    /**
+     * 瀑布流：按图片原始比例显示，不裁切。
+     * 已知比例的地址用缓存提前定高，首次加载完成后再校正并记下比例，滑动回来不会跳。
+     */
+    private void bindWaterfall(PosterImageView ivThumb, String url) {
+        ivThumb.applyWaterfall(true, PosterStyleHelper.getCachedRatio(url));
+        int width = mContext.getResources().getDisplayMetrics().widthPixels
+                / Math.max(1, com.github.tvbox.osc.util.Utils.getPosterSpanCount(mContext));
+        Picasso.get()
+                .load(url)
+                .resize(Math.max(1, width), 0)
+                .onlyScaleDown()
+                .noFade()
+                .error(R.drawable.img_loading_placeholder)
+                .into(ivThumb, new Callback() {
+                    @Override
+                    public void onSuccess() {
+                        Drawable d = ivThumb.getDrawable();
+                        if (d == null || d.getIntrinsicWidth() <= 0) return;
+                        float real = (float) d.getIntrinsicHeight() / d.getIntrinsicWidth();
+                        PosterStyleHelper.putCachedRatio(url, real);
+                        ivThumb.setWaterfallRatio(real);
+                    }
+
+                    @Override
+                    public void onError(Exception e) {
+                    }
+                });
+    }
+
     @Override
     protected void convert(BaseViewHolder helper, Movie.Video item) {
         helper.setText(R.id.tvName, item.name);
@@ -166,13 +199,26 @@ public class FastSearchAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHol
         Picasso.get().cancelRequest(ivThumb);
         ivThumb.setImageDrawable(null);
         if (isCardMode()) {
-            // 卡片已按比例定高，直接 centerCrop 铺满即可；按固定像素裁剪会把海报切变形
-            ivThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            PosterCardLayout card = helper.getView(R.id.posterCard);
+            PosterImageView posterIv = helper.getView(R.id.ivThumb);
+            boolean waterfall = PosterStyleHelper.isWaterfall();
+            // 瀑布流：卡片高度交给图片原始比例（不裁切）
+            card.setRatioDisabled(waterfall);
+            if (!waterfall) {
+                posterIv.applyWaterfall(false, 0f);
+                // 卡片已按比例定高，直接 centerCrop 铺满即可；按固定像素裁剪会把海报切变形
+                ivThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            }
             if (TextUtils.isEmpty(item.pic)) {
+                if (waterfall) posterIv.applyWaterfall(true, 1.5f);
                 ivThumb.setImageResource(R.drawable.img_loading_placeholder);
                 return;
             }
             String url = DefaultConfig.checkReplaceProxy(item.pic.trim());
+            if (waterfall) {
+                bindWaterfall(posterIv, url);
+                return;
+            }
             Picasso.get()
                     .load(url)
                     .noFade()
