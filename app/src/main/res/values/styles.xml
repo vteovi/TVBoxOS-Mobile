@@ -172,4 +172,16 @@
     </style>
 
 
+    <!-- 设备同步弹窗里的可选标签（订阅源/收藏…），选中态由 bg_sync_chip 的 state_selected 控制 -->
+    <style name="SyncChip">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">38dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:background">@drawable/bg_sync_chip</item>
+        <item name="android:focusable">true</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">@color/sync_chip_text</item>
+        <item name="android:textSize">13sp</item>
+    </style>
+
 </resources>

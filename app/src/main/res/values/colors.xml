@@ -77,4 +77,7 @@
     <color name="color_59353744">#59353744</color>
     <color name="color_80FF0057">#66FF0057</color>
 
+    <!-- 设备同步弹窗里的信息面板底色（浅色：淡灰） -->
+    <color name="sync_panel_bg">#F4F5F7</color>
+
 </resources>
