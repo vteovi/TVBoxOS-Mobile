@@ -233,6 +233,7 @@ public class GridFragment extends BaseLazyFragment {
         } else {
             mGridView.setLayoutManager(new V7GridLayoutManager(this.mContext, spanCount));
         }
+        mStyleGen = PosterStyleHelper.styleGeneration();
     }
 
     /**
@@ -322,6 +323,9 @@ public class GridFragment extends BaseLazyFragment {
     /** 标记配置(横竖屏)是否发生了变化，用于 onFragmentResume 时判断是否需要重建 LayoutManager */
     private boolean mConfigChanged = false;
 
+    /** 建 LayoutManager 时的海报样式版本；和当前不一致说明样式变过，可见时要重排 */
+    private int mStyleGen = -1;
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
@@ -343,6 +347,12 @@ public class GridFragment extends BaseLazyFragment {
             if (mGridView != null) {
                 applyGridLayoutManager();
             }
+        }
+        // 海报样式变过（可能是在首页点视图切换时本分栏并不可见）：变成可见时再按新样式重排。
+        // 点一次按钮就把所有分栏重绑一遍是「切换时卡一下」的主要来源，改成谁可见谁重排。
+        if (mGridView != null && gridAdapter != null
+                && mStyleGen != PosterStyleHelper.styleGeneration()) {
+            refreshPosterStyle();
         }
         // 分栏被销毁重建后 view 可能重新走了一遍创建流程，这里确保列表仍然绑着 adapter/LayoutManager
         if (mGridView != null && gridAdapter != null) {

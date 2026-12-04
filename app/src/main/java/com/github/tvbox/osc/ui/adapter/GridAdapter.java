@@ -82,7 +82,7 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
      * <p>宽度只约束到列宽，高度交给原图比例；已知比例的地址直接用缓存提前定高，
      * 首次加载完成后把比例记下来，滑动回来就不会再跳。
      */
-    private void bindWaterfall(PosterImageView ivThumb, String pic) {
+    private void bindWaterfall(PosterImageView ivThumb, String pic, String picTag) {
         float ratio = PosterStyleHelper.getCachedRatio(pic);
         ivThumb.applyWaterfall(true, ratio);
         Picasso.get()
@@ -96,7 +96,7 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
                     @Override
                     public void onSuccess() {
                         // 复用后地址可能已经变了，回调里必须再确认一次
-                        if (!pic.equals(ivThumb.getTag(TAG_PIC_URL))) return;
+                        if (!picTag.equals(ivThumb.getTag(TAG_PIC_URL))) return;
                         Drawable d = ivThumb.getDrawable();
                         if (d == null || d.getIntrinsicWidth() <= 0) return;
                         float real = (float) d.getIntrinsicHeight() / d.getIntrinsicWidth();
@@ -156,12 +156,15 @@ public class GridAdapter extends BaseQuickAdapter<Movie.Video, BaseViewHolder> {
         if (!TextUtils.isEmpty(item.pic)) {
             item.pic = item.pic.trim();
             String pic = DefaultConfig.checkReplaceProxy(item.pic);
-            // 复用池里同一个 View 再次绑同一张图时无需重新请求
-            if (!pic.equals(ivThumb.getTag(TAG_PIC_URL))) {
-                ivThumb.setTag(TAG_PIC_URL, pic);
-                ensureDecodeSize(ivThumb.getContext());
+            ensureDecodeSize(ivThumb.getContext());
+            // 标记里带上解码尺寸：切换海报样式/尺寸后宽高变了，同一个地址也要按新尺寸重新解码，
+            // 否则横版整行的大卡片会继续用竖版的小图，看着一片糊
+            String picTag = pic + "@" + sDecodeW + "x" + sDecodeH;
+            // 复用池里同一个 View 再次绑同一张图（且尺寸没变）时无需重新请求
+            if (!picTag.equals(ivThumb.getTag(TAG_PIC_URL))) {
+                ivThumb.setTag(TAG_PIC_URL, picTag);
                 if (waterfall) {
-                    bindWaterfall(posterIv, pic);
+                    bindWaterfall(posterIv, pic, picTag);
                 } else {
                     //由于部分电视机使用glide报错
                     Picasso.get()

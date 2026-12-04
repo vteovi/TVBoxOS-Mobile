@@ -28,6 +28,15 @@ public final class PosterStyleHelper {
     private static volatile int sStyle = -1;
 
     /**
+     * 样式版本号：每切换一次 +1。
+     *
+     * <p>网列表据此判断自己是不是还停在旧样式上——切换时只立即重排当前可见的分栏，
+     * 其余分栏等切过去（onFragmentResume）再按新样式重建，免得一次点击把所有分栏的
+     * 卡片都重新绑定、重新解码，点下去要顿一下。
+     */
+    private static volatile int sGeneration = 0;
+
+    /**
      * 瀑布流：图片地址 → 高/宽 比例。
      *
      * <p>瀑布流需要提前知道卡片高度，否则图片加载完高度一变，列表要重排、观感很跳。
@@ -68,7 +77,13 @@ public final class PosterStyleHelper {
     /** 清掉内存缓存，让下一次读取重新走 Hawk（备份恢复、切换样式后调用） */
     public static void invalidate() {
         sStyle = -1;
+        sGeneration++;
         GridAdapter.resetDecodeSize();
+    }
+
+    /** 当前样式版本号，用于判断某个列表是否需要按新样式重排 */
+    public static int styleGeneration() {
+        return sGeneration;
     }
 
     /** 视图切换按钮：竖向 → 横向 → 瀑布流 → 竖向 */

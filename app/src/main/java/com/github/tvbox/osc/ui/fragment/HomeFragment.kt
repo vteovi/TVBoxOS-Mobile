@@ -632,10 +632,21 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         dialog.show()
     }
 
-    /** 样式/尺寸变了：已创建的分栏重建 LayoutManager 并按新样式重绑 */
+    /**
+     * 样式/尺寸变了：只立即重排当前可见的分栏。
+     *
+     * 其他分栏各自记了样式版本号（PosterStyleHelper.styleGeneration），等切过去时再按新样式重建。
+     * 原来这里是「所有分栏一起重绑」，点一下按钮就要把好几个分栏的卡片全部重新绑定、重新解码，
+     * 就是切换时那一下卡顿的来源。
+     */
     private fun applyPosterStyleToFragments() {
-        for (f in fragments) {
-            if (f is GridFragment) f.refreshPosterStyle()
+        val current = mBinding.mViewPager.currentItem
+        val f = fragments.getOrNull(current) ?: return
+        // 第一个分栏是 UserFragment（豆瓣热播/站点推荐），和分类分栏用的是两套网格，
+        // 漏掉它就会出现「在首页点了切换，列数一点没变」
+        when (f) {
+            is GridFragment -> f.refreshPosterStyle()
+            is UserFragment -> f.refreshPosterStyle()
         }
     }
 
