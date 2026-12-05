@@ -29,12 +29,24 @@
             android:layout_marginHorizontal="20dp"
             android:paddingVertical="10dp">
 
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="40dp"
+                android:layout_marginTop="0dp"
+                android:layout_marginBottom="6dp"
+                android:text="首页与外观"
+                android:textColor="@color/text_sub_foreground"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:background="@drawable/bg_large_round_gray"
                 android:orientation="vertical"
-                android:paddingVertical="20dp"
-                android:background="@drawable/bg_large_round_gray">
+                android:paddingVertical="8dp">
+
 
                 <LinearLayout
                     android:id="@+id/llHomeRec"
@@ -64,7 +76,8 @@
                         android:id="@+id/tvHomeRec"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -105,6 +118,8 @@
                         android:id="@+id/tvPosterSize"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -145,7 +160,9 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:textColor="@color/text_sub_foreground"
-                        tools:text="竖向" />
+                        tools:text="竖向"
+                        android:textSize="14sp"
+                        />
 
                     <ImageView
                         android:layout_width="26dp"
@@ -156,20 +173,24 @@
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
 
+
                 <LinearLayout
                     android:id="@+id/llViewSwitch"
                     android:layout_width="match_parent"
-                    android:layout_height="@dimen/dp_60"
-                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/dp_60"
                     android:focusable="true"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
                     android:paddingHorizontal="40dp"
+                    android:paddingVertical="10dp"
                     android:foreground="?android:selectableItemBackground">
 
+                    <!-- 这一列必须占满剩余宽度（0dp + weight），否则长副标题会把右边的开关挤成 0 宽 -->
                     <LinearLayout
-                        android:layout_width="wrap_content"
+                        android:layout_width="0dp"
                         android:layout_height="wrap_content"
+                        android:layout_weight="1"
                         android:orientation="vertical">
 
                         <TextView
@@ -180,23 +201,23 @@
                             android:textSize="16sp"/>
 
                         <TextView
-                            android:layout_width="wrap_content"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
+                            android:layout_marginEnd="12dp"
+                            android:ellipsize="end"
+                            android:maxLines="2"
                             android:text="首页搜索框右侧，点按切换海报样式，长按选尺寸"
                             android:textColor="@color/text_sub_foreground"
                             android:textSize="11sp"/>
                     </LinearLayout>
 
-                    <Space
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1" />
-
                     <com.google.android.material.switchmaterial.SwitchMaterial
                         android:id="@+id/switchViewSwitch"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:layout_gravity="center_vertical"
+                        android:layout_marginStart="12dp"
                         android:clickable="false"/>
                 </LinearLayout>
 
@@ -209,7 +230,7 @@
                     android:focusable="true"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingHorizontal="20dp"
+                    android:paddingHorizontal="40dp"
                     android:visibility="gone">
 
                     <TextView
@@ -229,7 +250,8 @@
                         android:id="@+id/showFastSearchText"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -240,6 +262,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llTheme"
@@ -270,6 +293,8 @@
                         android:id="@+id/tvTheme"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -280,6 +305,28 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
+
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="40dp"
+                android:layout_marginTop="18dp"
+                android:layout_marginBottom="6dp"
+                android:text="播放与直播"
+                android:textColor="@color/text_sub_foreground"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_large_round_gray"
+                android:orientation="vertical"
+                android:paddingVertical="8dp">
+
 
                 <LinearLayout
                     android:id="@+id/llLiveApi"
@@ -311,7 +358,10 @@
                         android:layout_height="wrap_content"
                         android:maxWidth="180dp"
                         android:ellipsize="middle"
-                        android:singleLine="true" />
+                        android:singleLine="true"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
+                        />
 
                     <ImageView
                         android:layout_width="26dp"
@@ -321,6 +371,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llPrivateBrowsing"
@@ -352,15 +403,8 @@
                         android:layout_height="wrap_content"
                         android:clickable="false"/>
                 </LinearLayout>
-            </LinearLayout>
 
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:paddingVertical="20dp"
-                android:layout_marginTop="14dp"
-                android:background="@drawable/bg_large_round_gray">
+
                 <LinearLayout
                     android:id="@+id/llPlay"
                     android:layout_width="match_parent"
@@ -389,6 +433,8 @@
                         android:id="@+id/tvPlay"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -399,6 +445,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llVideoPurify"
@@ -429,6 +476,7 @@
                         android:clickable="false"/>
                 </LinearLayout>
 
+
                 <LinearLayout
                     android:id="@+id/llPressSpeed"
                     android:layout_width="match_parent"
@@ -457,7 +505,8 @@
                         android:id="@+id/tvSpeed"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -468,6 +517,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llBackgroundPlay"
@@ -497,6 +547,8 @@
                         android:id="@+id/tvBackgroundPlayType"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -507,6 +559,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llMediaCodec"
@@ -535,6 +588,8 @@
                         android:id="@+id/tvMediaCodec"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -573,7 +628,8 @@
                         android:id="@+id/tvRenderType"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -584,6 +640,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llScale"
@@ -611,7 +668,8 @@
                         android:id="@+id/tvScaleType"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -622,6 +680,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
                 <LinearLayout
                     android:id="@+id/llIjkCachePlay"
@@ -652,15 +711,27 @@
                         android:clickable="false"/>
                 </LinearLayout>
 
+
             </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="40dp"
+                android:layout_marginTop="18dp"
+                android:layout_marginBottom="6dp"
+                android:text="数据与同步"
+                android:textColor="@color/text_sub_foreground"
+                android:textSize="12sp"
+                android:textStyle="bold" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:background="@drawable/bg_large_round_gray"
                 android:orientation="vertical"
-                android:paddingVertical="20dp"
-                android:layout_marginTop="14dp"
-                android:background="@drawable/bg_large_round_gray">
+                android:paddingVertical="8dp">
+
 
                 <LinearLayout
                     android:id="@+id/llBackup"
@@ -727,43 +798,6 @@
 
 
                 <LinearLayout
-                    android:id="@+id/llDns"
-                    android:layout_width="match_parent"
-                    android:layout_height="@dimen/dp_60"
-                    android:focusable="true"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="40dp"
-                    android:foreground="?android:selectableItemBackground">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="安全DNS"
-                        android:textColor="@color/text_foreground"
-                        android:textSize="16sp"/>
-
-                    <Space
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1" />
-
-                    <TextView
-                        android:id="@+id/tvDns"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        />
-
-                    <ImageView
-                        android:layout_width="26dp"
-                        android:layout_height="26dp"
-                        android:layout_gravity="center"
-                        android:alpha="0.75"
-                        android:src="@drawable/icon_pre"
-                        app:tint="@color/text_foreground"/>
-                </LinearLayout>
-
-                <LinearLayout
                     android:id="@+id/llHistoryNum"
                     android:layout_width="match_parent"
                     android:layout_height="@dimen/dp_60"
@@ -790,7 +824,69 @@
                         android:id="@+id/tvHistoryNum"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
+                        />
 
+                    <ImageView
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.75"
+                        android:src="@drawable/icon_pre"
+                        app:tint="@color/text_foreground"/>
+                </LinearLayout>
+
+
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="40dp"
+                android:layout_marginTop="18dp"
+                android:layout_marginBottom="6dp"
+                android:text="其他"
+                android:textColor="@color/text_sub_foreground"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_large_round_gray"
+                android:orientation="vertical"
+                android:paddingVertical="8dp">
+
+
+                <LinearLayout
+                    android:id="@+id/llDns"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_60"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="40dp"
+                    android:foreground="?android:selectableItemBackground">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="安全DNS"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="16sp"/>
+
+                    <Space
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1" />
+
+                    <TextView
+                        android:id="@+id/tvDns"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
                         />
 
                     <ImageView
@@ -835,6 +931,7 @@
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
 
+
                 <LinearLayout
                     android:id="@+id/llResetApp"
                     android:layout_width="match_parent"
@@ -874,6 +971,7 @@
                         android:src="@drawable/icon_pre"
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
+
 
             </LinearLayout>
 
