@@ -158,11 +158,9 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
             refreshHomeSources()
             true
         }
-        // 手机布局：右下角浮动搜索按钮；平板/大屏布局（layout-sw600dp）：顶部右上角长条搜索框。
-        // 两个入口互斥存在，用安全调用 + findViewById 判空，避免另一套布局上 NPE。
-        mBinding.btnSearch?.setOnClickListener {
-            jumpActivity(FastSearchActivity::class.java)
-        }
+        // 搜索入口：手机（默认布局）是顶栏的图标按钮（原来是整条搜索框，窄屏太占地方）；
+        // 平板/大屏（layout-sw600dp）仍是顶栏整条搜索框。两者共用 @+id/search，这里用 findViewById 判空，
+        // 避免 ViewBinding 按默认布局生成类型后，在另一套布局上找不到控件而 NPE。
         mBinding.root.findViewById<View>(R.id.search)?.setOnClickListener {
             jumpActivity(FastSearchActivity::class.java)
         }

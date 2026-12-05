@@ -53,20 +53,24 @@
 
             </LinearLayout>
 
-            <!-- 搜索入口：紧跟在数据源按钮后面，宽度用 weight 占满剩余空间，随屏幕宽窄自动拉伸 -->
-            <TextView
-                android:id="@+id/search"
+            <!-- 手机窄屏不放整条搜索框（占掉一半顶栏还搜不了几个字），改成图标按钮，点按进搜索页。
+                 大屏（layout-sw600dp）那边仍然是整条搜索框。两者共用 @+id/search，代码用 findViewById。 -->
+            <Space
                 android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+
+            <ImageView
+                android:id="@+id/search"
+                android:layout_width="36dp"
                 android:layout_height="36dp"
-                android:layout_weight="1"
                 android:layout_marginStart="12dp"
                 android:background="@drawable/bg_search_box"
-                android:gravity="center_vertical"
-                android:paddingHorizontal="12dp"
-                android:hint="搜索"
-                android:textColorHint="@color/text_sub_foreground"
-                android:drawableTint="@color/text_sub_foreground"
-                android:drawableRight="@drawable/ic_search_18" />
+                android:contentDescription="搜索"
+                android:padding="8dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_search_18"
+                app:tint="@color/text_sub_foreground" />
 
             <!-- 视图切换：点按循环切换海报样式（竖向/横向/瀑布流），长按选海报尺寸。由设置控制显示 -->
             <ImageView
@@ -118,19 +122,5 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- 搜索入口：右下角圆形浮动按钮，样式与「我的」页的直播圆形按钮一致 -->
-    <com.google.android.material.floatingactionbutton.FloatingActionButton
-        android:id="@+id/btn_search"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_alignParentEnd="true"
-        android:layout_alignParentBottom="true"
-        android:layout_marginEnd="20dp"
-        android:layout_marginBottom="88dp"
-        android:backgroundTint="@color/colorPrimary"
-        android:contentDescription="搜索"
-        android:src="@drawable/ic_search_24"
-        app:borderWidth="0dp"
-        app:tint="@android:color/white" />
 
 </RelativeLayout>
