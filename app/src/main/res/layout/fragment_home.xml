@@ -123,4 +123,21 @@
     </LinearLayout>
 
 
+    <!-- 搜索入口：右下角圆形浮动按钮，样式与「我的」页的直播圆形按钮一致。
+         顶栏的搜索图标按钮也是入口，两个并存（悬浮按钮保留，别删）。 -->
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
+        android:id="@+id/btn_search"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_alignParentEnd="true"
+        android:layout_alignParentBottom="true"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="88dp"
+        android:backgroundTint="@color/colorPrimary"
+        android:contentDescription="搜索"
+        android:src="@drawable/ic_search_24"
+        app:borderWidth="0dp"
+        app:tint="@android:color/white" />
+
+
 </RelativeLayout>
