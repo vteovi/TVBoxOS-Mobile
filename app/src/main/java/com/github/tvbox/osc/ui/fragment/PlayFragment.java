@@ -284,6 +284,8 @@ public class PlayFragment extends BaseLazyFragment {
             @Override
             public void replay(boolean replay) {
                 autoRetryCount = 0;
+                // 用户主动重播：清掉「同一集短时间去重」的记录，否则点重播可能被合并掉
+                lastPlayUrl = null;
                 play(replay);
             }
 
@@ -725,6 +727,7 @@ public class PlayFragment extends BaseLazyFragment {
                     switch (which) {
                         case 0:
                             autoRetryCount = 0;
+                            lastPlayUrl = null;
                             play(false);
                             break;
                         case 1:
@@ -827,7 +830,17 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void errorWithRetry(String err, boolean finish) {
-        if (!autoRetry() && isAdded()) {
+        errorWithRetry(err, finish, true);
+    }
+
+    /**
+     * @param allowRetry 是否允许自动重试一次。
+     *                   解析失败 / 没拿到播放地址这类失败，重试会重新调用 spider 的 playerContent，
+     *                   网盘源会把「选择网盘扫码」的提示窗再弹一遍（用户点了取消又弹一个），
+     *                   所以这些调用点传 false，只提示、不重试。
+     */
+    void errorWithRetry(String err, boolean finish, boolean allowRetry) {
+        if (!(allowRetry && autoRetry()) && isAdded()) {
             requireActivity().runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
@@ -980,7 +993,7 @@ public class PlayFragment extends BaseLazyFragment {
             if (webviewTarget.length() > 0) {
                 initParse("", false, "", webviewTarget);
             } else {
-                errorWithRetry("播放地址为空", false);
+                errorWithRetry("播放地址为空", false, false);
             }
             return;
         }
@@ -989,7 +1002,7 @@ public class PlayFragment extends BaseLazyFragment {
             if (videoTarget.length() > 0 && !videoTarget.toLowerCase(java.util.Locale.ROOT).startsWith("video://")) {
                 playUrl(videoTarget, headers);
             } else {
-                errorWithRetry("播放地址为空", false);
+                errorWithRetry("播放地址为空", false, false);
             }
             return;
         }
@@ -1259,7 +1272,14 @@ public class PlayFragment extends BaseLazyFragment {
                     subtitleCacheKey = info.optString("subtKey", null);
                     String playUrl = info.optString("playUrl", "");
                     String flag = info.optString("flag");
-                    String url = info.getString("url");
+                    String url = info.optString("url", "");
+                    // 记录这一轮有没有拿到播放地址：没拿到时 autoRetry 不再重试，
+                    // 否则会再调一次 spider 的 playerContent，网盘源就把扫码提示窗又弹一遍。
+                    lastParseHasAddress = url.length() > 0;
+                    if (!lastParseHasAddress && !parse && !jx) {
+                        setTip("没有获取到播放地址：如果弹出了网盘提示，请在里面选网盘扫码后再试", false, true);
+                        return;
+                    }
                     HashMap<String, String> headers = null;
                     webUserAgent = null;
                     webHeaderMap = null;
@@ -1291,11 +1311,11 @@ public class PlayFragment extends BaseLazyFragment {
                     }
                 } catch (Throwable th) {
                     LogUtils.e(th.toString());
-//                        errorWithRetry("获取播放信息错误", true);
+//                        errorWithRetry("获取播放信息错误", true, false);
 //                        Toast.makeText(mContext, "获取播放信息错误1", Toast.LENGTH_SHORT).show();
                 }
             } else {
-                errorWithRetry("获取播放信息错误", true);
+                errorWithRetry("获取播放信息错误", true, false);
 //                    Toast.makeText(mContext, "获取播放信息错误", Toast.LENGTH_SHORT).show();
             }
         }
@@ -1444,11 +1464,29 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     private int autoRetryCount = 0;
+    /**
+     * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
+     *
+     * <p>网盘源需要扫码/登录时，spider 会自己弹一个「请选择任意网盘扫码后即可播放」的窗口，
+     * 用户点了取消，playerContent 就返回空地址。这时如果再自动重试一次，spider 会把同一个
+     * 提示窗原样再弹一遍，表现就是「点取消又弹一个一模一样的」。所以这一轮不再自动重试。</p>
+     */
+    private boolean lastParseHasAddress = true;
+    /** 上一次 play() 请求的剧集地址与时间，用于合并重复请求 */
+    private String lastPlayUrl = null;
+    private long lastPlayAt = 0L;
 
     boolean autoRetry() {
         if (loadFoundVideoUrls != null && loadFoundVideoUrls.size() > 0) {
             autoRetryFromLoadFoundVideoUrls();
             return true;
+        }
+        if (!lastParseHasAddress) {
+            // 上一轮连播放地址都没拿到（典型是网盘源的扫码提示被取消），重试还是同一个结果，
+            // 只会把提示窗再弹一次，直接放弃重试。
+            autoRetryCount = 0;
+            lastParseHasAddress = true;
+            return false;
         }
         if (autoRetryCount < 1) {
             autoRetryCount++;
@@ -1474,9 +1512,19 @@ public class PlayFragment extends BaseLazyFragment {
 
     public void play(boolean reset) {
         if (mVodInfo == null) return;
+        VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
+        // 同一集同一地址的重复请求合并：详情页自动播放和点选集、或同一处被触发两次时，
+        // spider 的 playerContent 会被连着调用两次，网盘源于是弹两个一模一样的扫码窗。
+        // reset=true（用户主动重播/重试）不受影响；正常重试在 1.5 秒之后才发生，也不受影响。
+        long now = System.currentTimeMillis();
+        if (!reset && vs.url != null && vs.url.equals(lastPlayUrl) && now - lastPlayAt < 1500) {
+            return;
+        }
+        lastPlayUrl = vs.url;
+        lastPlayAt = now;
+        lastParseHasAddress = true;
         lastPlayErrorDetail = "";
         PlayerError.clear();
-        VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
         EventBus.getDefault().post(new RefreshEvent(RefreshEvent.TYPE_REFRESH, mVodInfo.playIndex));
         EventBus.getDefault().post(new RefreshEvent(RefreshEvent.TYPE_REFRESH_NOTIFY, mVodInfo.name + "&&" + vs.name));
         String playTitleInfo = mVodInfo.name + " " + vs.name;
@@ -1827,7 +1875,7 @@ public class PlayFragment extends BaseLazyFragment {
                                 playUrl(rs.getString("url"), headers);
                             } catch (Throwable e) {
                                 e.printStackTrace();
-                                errorWithRetry("解析错误", false);
+                                errorWithRetry("解析错误", false, false);
 //                                setTip("解析错误", false, true);
                             }
                         }
@@ -1835,7 +1883,7 @@ public class PlayFragment extends BaseLazyFragment {
                         @Override
                         public void onError(Response<String> response) {
                             super.onError(response);
-                            errorWithRetry("解析错误", false);
+                            errorWithRetry("解析错误", false, false);
 //                            setTip("解析错误", false, true);
                         }
                     });
