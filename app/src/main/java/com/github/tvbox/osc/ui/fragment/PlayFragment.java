@@ -40,6 +40,7 @@ import androidx.lifecycle.Observer;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.DiffUtil;
 
+import com.github.tvbox.osc.util.MediaProbe;
 import com.github.tvbox.osc.util.Utils;
 import com.blankj.utilcode.util.LogUtils;
 import com.blankj.utilcode.util.RegexUtils;
@@ -302,7 +303,7 @@ public class PlayFragment extends BaseLazyFragment {
                 LOG.i("play error: " + detail.replace("\n", " | "));
                 requireActivity().runOnUiThread(() -> {
                     setTip("播放失败，点此查看详情", false, true);
-                    showPlaybackErrorDialog(detail);
+                    probeThenShowPlaybackError(detail);
                 });
             }
 
@@ -716,6 +717,40 @@ public class PlayFragment extends BaseLazyFragment {
         if (mCurrentUrl != null && mCurrentUrl.startsWith("proxy://"))
             sb.append("\n提示：这是 App 内部代理地址，外部播放器打不开");
         return sb.toString();
+    }
+
+    /**
+     * 容器/内核类失败时，先抓一眼地址返回的内容再弹窗。
+     *
+     * <p>Exo 的 3002、IJK 的 -10000 都只说「内核没认出这份数据」，分不清是容器没有解析器，
+     * 还是地址返回的其实是网页/JSON。探测只取前 512 字节，结果直接写进弹窗，
+     * 这样「为什么播不了」当场就有答案，不用再猜。</p>
+     */
+    private void probeThenShowPlaybackError(final String detail) {
+        final String url = mCurrentUrl;
+        final int code = PlayerError.getCode();
+        if (addressProbing || !MediaProbe.canProbe(url) || !needsAddressProbe(code)) {
+            showPlaybackErrorDialog(detail);
+            return;
+        }
+        addressProbing = true;
+        final HashMap<String, String> headers = mCurrentHeaders;
+        setTip("正在检查这个地址返回了什么…", true, true);
+        new Thread(() -> {
+            final String probe = MediaProbe.describe(url, headers);
+            if (!isAdded()) return;
+            requireActivity().runOnUiThread(() -> {
+                addressProbing = false;
+                setTip("播放失败，点此查看详情", false, true);
+                showPlaybackErrorDialog(detail + "\n" + probe);
+            });
+        }, "play-address-probe").start();
+    }
+
+    /** 只有「解析不出内容」这一类才值得探测；网络错误、403 之类已经写在错误里了 */
+    private boolean needsAddressProbe(int code) {
+        return code == 3000 || code == 3001 || code == 3002 || code == 3003
+                || code == -10000 || code == -1007 || code == -1010;
     }
 
     /**
@@ -1481,6 +1516,8 @@ public class PlayFragment extends BaseLazyFragment {
      * 换一集（地址变了）会重新允许兜底。</p>
      */
     private String ijkFallbackUrl = null;
+    /** 正在探测地址返回内容，避免连续错误回调叠出多个探测线程 */
+    private boolean addressProbing = false;
     /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
@@ -1538,8 +1575,9 @@ public class PlayFragment extends BaseLazyFragment {
         }
         // 只有 Exo（2）会报容器不支持；IJK/系统播放器报错说明它们的解封装也失败了
         if (playerType != 2) return false;
-        // 网盘/本地代理地址里已经有自己的播放链路，不在这一层插队
-        if (mCurrentUrl.startsWith("proxy://")) return false;
+        // 本地代理地址（proxy:// 已被换成 127.0.0.1/proxy?...）返回的是解析页而不是视频，
+        // 换内核一样放不出来，别在这里瞎兜底
+        if (isLocalProxyUrl(mCurrentUrl)) return false;
         ijkFallbackUrl = mCurrentUrl;
         autoRetryCount = 0;
         final String url = mCurrentUrl;

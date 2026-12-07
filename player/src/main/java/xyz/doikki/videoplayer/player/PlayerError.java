@@ -75,6 +75,9 @@ public class PlayerError {
             case 200:
                 type = "视频解码失败";
                 break;
+            case -10000:
+                type = "IJK 内核解封装/解码失败（内核没给出具体原因）";
+                break;
             default:
                 type = "错误类型 " + what;
                 break;
@@ -103,6 +106,12 @@ public class PlayerError {
                 break;
             case -5:
                 sb.append(" IO 错误（多为网络中断）");
+                break;
+            case -1094995529:
+                sb.append(" 内容不是可识别的视频（常见于地址返回网页/JSON，或文件损坏）");
+                break;
+            case -541478725:
+                sb.append(" 数据提前结束（文件不完整/链接被截断）");
                 break;
             default:
                 break;
