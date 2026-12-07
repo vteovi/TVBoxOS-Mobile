@@ -1,23 +1,18 @@
 package com.github.tvbox.osc.ui.adapter;
 
+import android.text.TextUtils;
 import android.view.View;
-import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 
-import com.blankj.utilcode.util.ColorUtils;
-import com.blankj.utilcode.util.LogUtils;
-import com.bumptech.glide.Glide;
-import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.chad.library.adapter.base.BaseQuickAdapter;
 import com.chad.library.adapter.base.BaseViewHolder;
 import com.github.tvbox.osc.R;
 import com.github.tvbox.osc.api.SubscriptionChecker;
 import com.github.tvbox.osc.bean.Subscription;
-import com.github.tvbox.osc.bean.VideoFolder;
-import com.github.tvbox.osc.bean.VideoInfo;
+import com.github.tvbox.osc.util.SubsCache;
 
 import java.util.Comparator;
 import java.util.List;
@@ -29,12 +24,19 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
      */
     private String loadingUrl;
 
+    /** 正在缓存的那条订阅地址（空 = 没有缓存任务在跑） */
+    private String cachingUrl;
+
     public SubscriptionAdapter() {
         super(R.layout.item_subscription);
     }
 
     public void setLoadingUrl(String url) {
         this.loadingUrl = url;
+    }
+
+    public void setCachingUrl(String url) {
+        this.cachingUrl = url;
     }
 
     @Override
@@ -48,6 +50,12 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         if (!item.isBuiltIn()) {
             helper.addOnClickListener(R.id.iv_del);
         }
+        // 卡片描边跟随「当前使用中的订阅」（背景是 selector，靠 selected 状态切换）
+        helper.itemView.setSelected(item.isChecked());
+
+        bindCache(helper, item);
+        helper.addOnClickListener(R.id.tv_check_action);
+
         TextView tvStatus = helper.getView(R.id.tv_status);
         if (loadingUrl != null && loadingUrl.equals(item.getUrl())) {
             tvStatus.setVisibility(View.VISIBLE);
@@ -55,6 +63,46 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
             tvStatus.setTextColor(ContextCompat.getColor(tvStatus.getContext(), R.color.colorPrimary));
         } else {
             applyCheckStatus(tvStatus, item.getUrl());
+        }
+    }
+
+    /**
+     * 缓存状态与「缓存 / 重新缓存」按钮。
+     * 内置/本地订阅（assets、clan 本地文件）没有下载成本，不显示缓存按钮。
+     */
+    private void bindCache(BaseViewHolder helper, Subscription item) {
+        TextView info = helper.getView(R.id.tv_cache_info);
+        TextView action = helper.getView(R.id.tv_cache_action);
+        if (info == null || action == null) return;
+
+        String url = item.getUrl();
+        if (!SubsCache.canCache(url)) {
+            info.setText("");
+            action.setVisibility(View.GONE);
+            return;
+        }
+        action.setVisibility(View.VISIBLE);
+        helper.addOnClickListener(R.id.tv_cache_action);
+
+        if (cachingUrl != null && cachingUrl.equals(url)) {
+            info.setText("正在缓存…");
+            info.setTextColor(ContextCompat.getColor(info.getContext(), R.color.colorPrimary));
+            action.setText("缓存中");
+            action.setAlpha(0.5f);
+            action.setEnabled(false);
+            return;
+        }
+        action.setEnabled(true);
+        action.setAlpha(1f);
+        String desc = SubsCache.describe(url);
+        if (TextUtils.isEmpty(desc)) {
+            info.setText("未缓存 · 切换时自动下载");
+            info.setTextColor(ContextCompat.getColor(info.getContext(), R.color.text_sub_foreground));
+            action.setText("缓存");
+        } else {
+            info.setText(desc);
+            info.setTextColor(ContextCompat.getColor(info.getContext(), R.color.text_sub_foreground));
+            action.setText("重新缓存");
         }
     }
 

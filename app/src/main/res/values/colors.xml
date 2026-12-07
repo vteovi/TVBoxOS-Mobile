@@ -80,4 +80,12 @@
     <!-- 设备同步弹窗里的信息面板底色（浅色：淡灰） -->
     <color name="sync_panel_bg">#F4F5F7</color>
 
+    <!-- 订阅卡片（浅色：白卡片 + 浅灰边，当前使用中的用主色描边） -->
+    <color name="subs_card_bg">#FFFFFF</color>
+    <color name="subs_card_bg_selected">#EEF2FE</color>
+    <color name="subs_card_stroke">#E4E6EA</color>
+    <!-- 卡片上「缓存 / 检测」小按钮底色 -->
+    <color name="subs_chip_bg">#F2F3F5</color>
+    <color name="subs_chip_stroke">#DEE0E4</color>
+
 </resources>

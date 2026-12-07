@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 订阅卡片：选中/当前使用的订阅用主色描边 + 浅色底区分 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/subs_card_bg_selected" />
+            <stroke
+                android:width="1.5dp"
+                android:color="@color/colorPrimary" />
+            <corners android:radius="16dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/subs_card_bg" />
+            <stroke
+                android:width="1dp"
+                android:color="@color/subs_card_stroke" />
+            <corners android:radius="16dp" />
+        </shape>
+    </item>
+</selector>

@@ -15,6 +15,8 @@ public class HawkConfig {
     public static final String SUBSCRIPTIONS_CHECK = "api_check_result";
     /** 上一次订阅检测的完成时间与耗时，格式 "完成时间,耗时" */
     public static final String SUBSCRIPTIONS_CHECK_TIME = "api_check_time";
+    /** 订阅本地缓存记录（JSON 数组，元素含 url/cachedAt/sourceCount/jarUrl/offline） */
+    public static final String SUBS_CACHE = "subs_cache_record";
     public static final String LIVE_HISTORY = "live_history";
     public static final String EPG_HISTORY = "epg_history";
     public static final String HOME_API = "home_api";

@@ -275,6 +275,55 @@ public class SubscriptionChecker {
         notifyFinished();
     }
 
+    /**
+     * 只检测一条订阅（订阅卡片上的「检测」）。
+     *
+     * <p>与整轮检测互不干扰：不清空已有的结果、不推进整轮的游标，
+     * 结算方式只是把这一条的状态写进同一张结果表，所以卡片上照样显示可用/不可用，
+     * 也会跟着落盘。整轮检测正在跑时不允许插队（{@code return false}）。</p>
+     *
+     * @param onDone 该条出结果后在主线程回调（可为空）
+     * @return false 表示整轮检测正在进行或参数无效
+     */
+    public boolean checkSingle(String name, String url, final Runnable onDone) {
+        if (running) return false;
+        if (url == null || url.trim().isEmpty()) return false;
+        final String key = url;
+        Item item = items.get(key);
+        if (item == null) {
+            item = new Item(name, key);
+            items.put(key, item);
+            queue.add(key);
+        }
+        item.state = STATE_RUNNING;
+        item.ok = false;
+        item.detail = "";
+        notifyChanged();
+        ApiConfig.get().checkConfig(key, new ApiConfig.ConfigCheckCallback() {
+            @Override
+            public void onResult(final boolean ok, final String detail) {
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        Item target = items.get(key);
+                        // 整轮检测已经开始（会清空结果表）就不用再改状态了
+                        if (target != null && target.state == STATE_RUNNING) {
+                            target.ok = ok;
+                            target.state = ok ? STATE_OK : STATE_FAIL;
+                            target.detail = detail == null ? "" : detail;
+                            // 单测也算一次检测：状态条上的「上次检测」时间要跟着更新
+                            savedAt = System.currentTimeMillis();
+                            persist();
+                            notifyChanged();
+                        }
+                        if (onDone != null) onDone.run();
+                    }
+                });
+            }
+        });
+        return true;
+    }
+
     private void checkNext(final int currentRound) {
         if (!running || currentRound != round) return;
         if (cursor >= queue.size()) {

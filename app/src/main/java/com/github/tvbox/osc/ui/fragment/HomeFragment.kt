@@ -39,6 +39,7 @@ import com.github.tvbox.osc.ui.dialog.TipDialog
 import com.github.tvbox.osc.util.DefaultConfig
 import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.PosterStyleHelper
+import com.github.tvbox.osc.util.SubsCache
 import com.github.tvbox.osc.util.Utils
 import com.github.tvbox.osc.viewmodel.SourceViewModel
 import com.lxj.xpopup.XPopup
@@ -353,7 +354,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     }
 
     private fun loadConfig(){
-        ApiConfig.get().loadConfig(onlyConfigChanged, object : LoadConfigCallback {
+        // 订阅页显式「缓存」过、并标成只读本地的订阅：首次/切换都直接读本地缓存，
+        // 不再后台联网刷新 —— 想更新采集站或爬虫，回订阅页点「重新缓存」。
+        val cacheOnly = onlyConfigChanged || SubsCache.isOffline(Hawk.get(HawkConfig.API_URL, ""))
+        ApiConfig.get().loadConfig(cacheOnly, object : LoadConfigCallback {
 
             override fun retry() {
                 mHandler.post { initData() }

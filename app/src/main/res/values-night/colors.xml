@@ -23,4 +23,11 @@
     <!-- 设备同步弹窗里的信息面板底色（深色：近黑） -->
     <color name="sync_panel_bg">#141414</color>
 
+    <!-- 订阅卡片（深色：近黑卡片 + 深灰边，当前使用中的用主色描边） -->
+    <color name="subs_card_bg">#141414</color>
+    <color name="subs_card_bg_selected">#1B2233</color>
+    <color name="subs_card_stroke">#2A2A2A</color>
+    <color name="subs_chip_bg">#1C1C1C</color>
+    <color name="subs_chip_stroke">#3A3A3A</color>
+
 </resources>
