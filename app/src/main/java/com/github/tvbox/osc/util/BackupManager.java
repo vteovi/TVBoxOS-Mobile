@@ -30,7 +30,9 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 数据备份/恢复：导出 JSON 文件
@@ -105,140 +107,220 @@ public class BackupManager {
             HawkConfig.WALLPAPER_HISTORY,
             HawkConfig.HISTORY_SEARCH,
             HawkConfig.POSTER_SIZE,
+            HawkConfig.POSTER_STYLE,
+            HawkConfig.SHOW_VIEW_SWITCH,
             HawkConfig.LANDSCAPE_CARD,
             HawkConfig.SEARCH_CARD_MODE,
             HawkConfig.SHOW_PREVIEW,
             HawkConfig.DEBUG_OPEN
     };
 
+    // ============================ 范围化导出 / 导入（局域网设备同步） ============================
+
+    /** 可同步的数据类别，与备份 JSON 里的字段一一对应 */
+    public static final String SCOPE_COLLECTS = "collects";
+    public static final String SCOPE_RECORDS = "records";
+    public static final String SCOPE_SETTINGS = "settings";
+    public static final String SCOPE_SUBSCRIPTIONS = "subscriptions";
+
+    public static Set<String> allScopes() {
+        Set<String> s = new LinkedHashSet<>();
+        s.add(SCOPE_SUBSCRIPTIONS);
+        s.add(SCOPE_SETTINGS);
+        s.add(SCOPE_COLLECTS);
+        s.add(SCOPE_RECORDS);
+        return s;
+    }
+
+    /** 导入进度回调：写库阶段每几条报一次；isCancelled 用来中途停止 */
+    public interface ImportProgress {
+        void onProgress(String scope, int done, int total);
+
+        boolean isCancelled();
+    }
+
+    /** 导入结果：各库实际写入的条数（反复同步同一份数据时全是 0） */
+    public static class ImportResult {
+        public int collectAdded;
+        public int collectUpdated;
+        public int recordAdded;
+        public int recordUpdated;
+        public int subAdded;
+        public int subDedup;
+        public boolean settingsApplied;
+        public boolean cancelled;
+        public boolean failed;
+        public String summary = "";
+
+        public int totalChanged() {
+            return collectAdded + collectUpdated + recordAdded + recordUpdated + subAdded;
+        }
+    }
+
     /**
-     * 导出备份到 JSON 文件
+     * 导出指定范围的数据，返回与备份文件同构的 JsonObject：
+     * {"version":2,"collects":[...],"records":[...],"settings":{...},"localFiles":{...}}
+     * scopes 传 null 表示全部导出。
      */
-    public static boolean exportBackup(File outFile) {
+    public static JsonObject exportScoped(Set<String> scopes) {
+        boolean wantCollects = scopes == null || scopes.contains(SCOPE_COLLECTS);
+        boolean wantRecords = scopes == null || scopes.contains(SCOPE_RECORDS);
+        boolean wantSettings = scopes == null || scopes.contains(SCOPE_SETTINGS);
+        boolean wantSubs = scopes == null || scopes.contains(SCOPE_SUBSCRIPTIONS);
         try {
             JsonObject root = new JsonObject();
-            root.addProperty("version", 1);
+            root.addProperty("version", 2);
             root.addProperty("app", "TVBoxOS-Mobile");
             root.addProperty("exportTime", System.currentTimeMillis());
 
             // 1. 收藏列表
-            List<VodCollect> collects = AppDataManager.get().getVodCollectDao().getAll();
-            JsonArray collectArr = new JsonArray();
-            for (VodCollect c : collects) {
-                JsonObject obj = new JsonObject();
-                obj.addProperty("sourceKey", c.sourceKey);
-                obj.addProperty("vodId", c.vodId);
-                obj.addProperty("name", c.name);
-                obj.addProperty("pic", c.pic);
-                obj.addProperty("updateTime", c.updateTime);
-                collectArr.add(obj);
+            if (wantCollects) {
+                List<VodCollect> collects = AppDataManager.get().getVodCollectDao().getAll();
+                JsonArray collectArr = new JsonArray();
+                if (collects != null) {
+                    for (VodCollect c : collects) {
+                        JsonObject obj = new JsonObject();
+                        obj.addProperty("sourceKey", c.sourceKey);
+                        obj.addProperty("vodId", c.vodId);
+                        obj.addProperty("name", c.name);
+                        obj.addProperty("pic", c.pic);
+                        obj.addProperty("updateTime", c.updateTime);
+                        collectArr.add(obj);
+                    }
+                }
+                root.add("collects", collectArr);
             }
-            root.add("collects", collectArr);
 
             // 2. 历史记录
-            List<VodRecord> records = AppDataManager.get().getVodRecordDao().getAll(100000);
-            JsonArray recordArr = new JsonArray();
-            for (VodRecord r : records) {
-                JsonObject obj = new JsonObject();
-                obj.addProperty("sourceKey", r.sourceKey);
-                obj.addProperty("vodId", r.vodId);
-                obj.addProperty("updateTime", r.updateTime);
-                obj.addProperty("dataJson", r.dataJson);
-                recordArr.add(obj);
+            if (wantRecords) {
+                List<VodRecord> records = AppDataManager.get().getVodRecordDao().getAll(100000);
+                JsonArray recordArr = new JsonArray();
+                if (records != null) {
+                    for (VodRecord r : records) {
+                        JsonObject obj = new JsonObject();
+                        obj.addProperty("sourceKey", r.sourceKey);
+                        obj.addProperty("vodId", r.vodId);
+                        obj.addProperty("updateTime", r.updateTime);
+                        obj.addProperty("dataJson", r.dataJson);
+                        recordArr.add(obj);
+                    }
+                }
+                root.add("records", recordArr);
             }
-            root.add("records", recordArr);
 
-            // 3. Hawk 设置
-            JsonObject settings = new JsonObject();
-            // 本地(文件/ content)配置内容池: key=原 url, value=base64 文件内容。
-            // 设备间同步/换机时, 仅 URL 字符串无法跨设备使用(指向发送端私有路径), 必须把文件内容一起带走, 接收端据此重建私有文件。
-            // 覆盖: 订阅源(SUBSCRIPTIONS)、当前影视源(API_URL)、直播源(LIVE_URL) 等本地文件型配置。
-            JsonObject localFiles = null;
-            // 复杂对象(非基础类型)设置的类型登记表: key=设置项, value=具体类名(如 java.util.ArrayList),
-            // 导入端据此用 Gson 还原成正确类型; 不记录类型的话 Gson 只能还原成 LinkedTreeMap。
-            JsonObject complexTypes = null;
-            for (String key : BACKUP_KEYS) {
-                if (key.equals(HawkConfig.API_URL) || key.equals(HawkConfig.LIVE_URL)) {
-                    // 本地文件型配置(影视源/直播源): sp 里存的是 Hawk 的 "type#value" 包装串,
-                    // 直接拿来判断 isLocalUrl 会误判, 必须用 Hawk API 取真实 url 值再判断与打包。
-                    if (Hawk.contains(key)) {
-                        try {
-                            String real = Hawk.get(key, "");
-                            settings.addProperty(key, real);
-                            if (isLocalUrl(real)) {
-                                byte[] data = readLocalBytes(real);
-                                if (data != null) {
-                                    if (localFiles == null) {
-                                        localFiles = new JsonObject();
+            // 3. Hawk 设置（订阅源列表属于「订阅源」类别，单独判断）
+            if (wantSettings || wantSubs) {
+                JsonObject settings = new JsonObject();
+                // 本地(文件/ content)配置内容池: key=原 url, value=base64 文件内容。
+                // 设备间同步/换机时, 仅 URL 字符串无法跨设备使用(指向发送端私有路径), 必须把文件内容一起带走, 接收端据此重建私有文件。
+                JsonObject localFiles = null;
+                // 复杂对象(非基础类型)设置的类型登记表: key=设置项, value=具体类名(如 java.util.ArrayList),
+                // 导入端据此用 Gson 还原成正确类型; 不记录类型的话 Gson 只能还原成 LinkedTreeMap。
+                JsonObject complexTypes = null;
+                for (String key : BACKUP_KEYS) {
+                    boolean isSubKey = key.equals(HawkConfig.SUBSCRIPTIONS);
+                    // 只导出勾选过的类别：订阅源单独一类，其余都算「App 配置」
+                    if (isSubKey ? !wantSubs : !wantSettings) {
+                        continue;
+                    }
+                    if (key.equals(HawkConfig.API_URL) || key.equals(HawkConfig.LIVE_URL)) {
+                        // 本地文件型配置(影视源/直播源): sp 里存的是 Hawk 的 "type#value" 包装串,
+                        // 直接拿来判断 isLocalUrl 会误判, 必须用 Hawk API 取真实 url 值再判断与打包。
+                        if (Hawk.contains(key)) {
+                            try {
+                                String real = Hawk.get(key, "");
+                                settings.addProperty(key, real);
+                                if (isLocalUrl(real)) {
+                                    byte[] data = readLocalBytes(real);
+                                    if (data != null) {
+                                        if (localFiles == null) {
+                                            localFiles = new JsonObject();
+                                        }
+                                        localFiles.addProperty(real, Base64.encodeToString(data, Base64.NO_WRAP));
                                     }
-                                    localFiles.addProperty(real, Base64.encodeToString(data, Base64.NO_WRAP));
+                                }
+                            } catch (Exception ignore) {
+                            }
+                        }
+                        continue;
+                    }
+                    if (key.equals(HawkConfig.SUBSCRIPTIONS)) {
+                        // 订阅源是 List<Subscription>: 用 Hawk 取出真实对象后再 Gson 序列化为
+                        // "字符串"写入(不要直接 add JsonArray, 否则导入端 getAsString() 会抛异常而静默失败)。
+                        try {
+                            ArrayList<Subscription> subs = Hawk.get(HawkConfig.SUBSCRIPTIONS, new ArrayList<Subscription>());
+                            settings.addProperty(HawkConfig.SUBSCRIPTIONS, new Gson().toJson(subs));
+                            // 把本地订阅文件内容一同打包
+                            for (Subscription sub : subs) {
+                                if (isLocalUrl(sub.getUrl())) {
+                                    byte[] data = readLocalBytes(sub.getUrl());
+                                    if (data != null) {
+                                        if (localFiles == null) {
+                                            localFiles = new JsonObject();
+                                        }
+                                        localFiles.addProperty(sub.getUrl(), Base64.encodeToString(data, Base64.NO_WRAP));
+                                    }
                                 }
                             }
                         } catch (Exception ignore) {
                         }
+                        continue;
                     }
-                    continue;
-                }
-                if (key.equals(HawkConfig.SUBSCRIPTIONS)) {
-                    // 订阅源是 List<Subscription>: 用 Hawk 取出真实对象后再 Gson 序列化为
-                    // "字符串"写入(不要直接 add JsonArray, 否则导入端 getAsString() 会抛异常而静默失败)。
+                    // 其余设置项: 一律用 Hawk API 取"真实值"再导出(不搬运 Hawk 的 type#value 序列化串,
+                    // 那种做法实测同步后设置不生效)。基础类型直接写, 复杂对象 Gson 序列化并登记类型名。
+                    if (!Hawk.contains(key)) {
+                        continue;
+                    }
                     try {
-                        ArrayList<Subscription> subs = Hawk.get(HawkConfig.SUBSCRIPTIONS, new ArrayList<Subscription>());
-                        settings.addProperty(HawkConfig.SUBSCRIPTIONS, new Gson().toJson(subs));
-                        // 把本地订阅文件内容一同打包
-                        for (Subscription sub : subs) {
-                            if (isLocalUrl(sub.getUrl())) {
-                                byte[] data = readLocalBytes(sub.getUrl());
-                                if (data != null) {
-                                    if (localFiles == null) {
-                                        localFiles = new JsonObject();
-                                    }
-                                    localFiles.addProperty(sub.getUrl(), Base64.encodeToString(data, Base64.NO_WRAP));
-                                }
+                        Object val = Hawk.get(key);
+                        if (val instanceof String) {
+                            settings.addProperty(key, (String) val);
+                        } else if (val instanceof Integer) {
+                            settings.addProperty(key, (Integer) val);
+                        } else if (val instanceof Long) {
+                            settings.addProperty(key, (Long) val);
+                        } else if (val instanceof Boolean) {
+                            settings.addProperty(key, (Boolean) val);
+                        } else if (val instanceof Float) {
+                            settings.addProperty(key, (Float) val);
+                        } else if (val instanceof Double) {
+                            settings.addProperty(key, (Double) val);
+                        } else if (val != null) {
+                            settings.addProperty(key, new Gson().toJson(val));
+                            if (complexTypes == null) {
+                                complexTypes = new JsonObject();
                             }
+                            complexTypes.addProperty(key, val.getClass().getName());
                         }
                     } catch (Exception ignore) {
                     }
-                    continue;
                 }
-                // 其余设置项: 一律用 Hawk API 取"真实值"再导出(不搬运 Hawk 的 type#value 序列化串,
-                // 那种做法实测同步后设置不生效)。基础类型直接写, 复杂对象 Gson 序列化并登记类型名。
-                if (!Hawk.contains(key)) {
-                    continue;
+                if (settings.size() > 0) {
+                    root.add("settings", settings);
                 }
-                try {
-                    Object val = Hawk.get(key);
-                    if (val instanceof String) {
-                        settings.addProperty(key, (String) val);
-                    } else if (val instanceof Integer) {
-                        settings.addProperty(key, (Integer) val);
-                    } else if (val instanceof Long) {
-                        settings.addProperty(key, (Long) val);
-                    } else if (val instanceof Boolean) {
-                        settings.addProperty(key, (Boolean) val);
-                    } else if (val instanceof Float) {
-                        settings.addProperty(key, (Float) val);
-                    } else if (val instanceof Double) {
-                        settings.addProperty(key, (Double) val);
-                    } else if (val != null) {
-                        settings.addProperty(key, new Gson().toJson(val));
-                        if (complexTypes == null) {
-                            complexTypes = new JsonObject();
-                        }
-                        complexTypes.addProperty(key, val.getClass().getName());
-                    }
-                } catch (Exception ignore) {
+                if (complexTypes != null) {
+                    root.add("complexTypes", complexTypes);
+                }
+                if (localFiles != null) {
+                    root.add("localFiles", localFiles);
                 }
             }
-            root.add("settings", settings);
-            if (complexTypes != null) {
-                root.add("complexTypes", complexTypes);
-            }
-            if (localFiles != null) {
-                root.add("localFiles", localFiles);
-            }
+            return root;
+        } catch (Exception e) {
+            e.printStackTrace();
+            return null;
+        }
+    }
 
-            // 写文件
+    /**
+     * 导出备份到 JSON 文件（全部数据）
+     */
+    public static boolean exportBackup(File outFile) {
+        try {
+            JsonObject root = exportScoped(null);
+            if (root == null) {
+                return false;
+            }
             FileWriter writer = new FileWriter(outFile);
             writer.write(root.toString());
             writer.close();
@@ -262,64 +344,74 @@ public class BackupManager {
      * @param mode REPLACE=清空本机后写入；MERGE=与本机数据取并集
      */
     public static boolean importBackup(File inFile, ImportMode mode) {
-        lastImportSummary = "";
         try {
             FileReader reader = new FileReader(inFile);
             JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
             reader.close();
+            return !importScoped(root, null, mode, null).failed;
+        } catch (Exception e) {
+            e.printStackTrace();
+            return false;
+        }
+    }
 
-            int[] collectStat = new int[]{0, 0}; // {新增, 更新}
-            int[] recordStat = new int[]{0, 0};
-            int[] subStat = new int[]{0, 0}; // {新增订阅数, 去重条数}
-
+    /**
+     * 按范围导入（局域网设备同步用）。scopes 传 null 表示全部导入。
+     * 只处理勾选过的类别，对方多给的字段一概不碰。
+     */
+    public static ImportResult importScoped(JsonObject root, Set<String> scopes, ImportMode mode,
+                                            ImportProgress progress) {
+        ImportResult result = new ImportResult();
+        lastImportSummary = "";
+        boolean wantCollects = scopes == null || scopes.contains(SCOPE_COLLECTS);
+        boolean wantRecords = scopes == null || scopes.contains(SCOPE_RECORDS);
+        boolean wantSettings = scopes == null || scopes.contains(SCOPE_SETTINGS);
+        boolean wantSubs = scopes == null || scopes.contains(SCOPE_SUBSCRIPTIONS);
+        try {
             // 1. 恢复收藏
-            if (root.has("collects")) {
+            if (!result.cancelled && wantCollects && root.has("collects")) {
                 JsonArray collectArr = root.getAsJsonArray("collects");
                 if (mode == ImportMode.MERGE) {
-                    collectStat = mergeCollects(collectArr);
+                    int[] st = mergeCollects(collectArr, progress);
+                    result.collectAdded = st[0];
+                    result.collectUpdated = st[1];
+                    result.cancelled = st[2] > 0;
                 } else {
-                    // 先清空
-                    AppDataManager.get().getVodCollectDao().deleteAll();
-                    for (int i = 0; i < collectArr.size(); i++) {
-                        JsonObject obj = collectArr.get(i).getAsJsonObject();
-                        VodCollect c = new VodCollect();
-                        c.sourceKey = obj.has("sourceKey") ? obj.get("sourceKey").getAsString() : "";
-                        c.vodId = obj.has("vodId") ? obj.get("vodId").getAsString() : "";
-                        c.name = obj.has("name") ? obj.get("name").getAsString() : "";
-                        c.pic = obj.has("pic") ? obj.get("pic").getAsString() : "";
-                        c.updateTime = obj.has("updateTime") ? obj.get("updateTime").getAsLong() : 0;
-                        AppDataManager.get().getVodCollectDao().insert(c);
-                    }
+                    result.cancelled = replaceCollects(collectArr, progress);
+                    result.collectAdded = collectArr.size();
                 }
             }
 
             // 2. 恢复历史
-            if (root.has("records")) {
+            if (!result.cancelled && wantRecords && root.has("records")) {
                 JsonArray recordArr = root.getAsJsonArray("records");
                 if (mode == ImportMode.MERGE) {
-                    recordStat = mergeRecords(recordArr);
-                } else {
-                    AppDataManager.get().getVodRecordDao().deleteAll();
-                    for (int i = 0; i < recordArr.size(); i++) {
-                        JsonObject obj = recordArr.get(i).getAsJsonObject();
-                        VodRecord r = new VodRecord();
-                        r.sourceKey = obj.has("sourceKey") ? obj.get("sourceKey").getAsString() : "";
-                        r.vodId = obj.has("vodId") ? obj.get("vodId").getAsString() : "";
-                        r.updateTime = obj.has("updateTime") ? obj.get("updateTime").getAsLong() : 0;
-                        r.dataJson = obj.has("dataJson") ? obj.get("dataJson").getAsString() : "";
-                        AppDataManager.get().getVodRecordDao().insert(r);
+                    int[] st = mergeRecords(recordArr, progress);
+                    result.recordAdded = st[0];
+                    result.recordUpdated = st[1];
+                    if (st[2] > 0) {
+                        result.cancelled = true;
                     }
+                } else {
+                    if (replaceRecords(recordArr, progress)) {
+                        result.cancelled = true;
+                    }
+                    result.recordAdded = recordArr.size();
                 }
             }
 
             // 3. 恢复设置
-            if (root.has("settings")) {
+            if (!result.cancelled && (wantSettings || wantSubs) && root.has("settings")) {
                 JsonObject settings = root.getAsJsonObject("settings");
                 // 本地文件内容池(跨设备重建用): key=原本地 url, value=Base64 文件内容
                 JsonObject lf = root.has("localFiles") ? root.getAsJsonObject("localFiles") : null;
                 // 复杂对象类型登记表(导出端写入)
                 JsonObject complexTypes = root.has("complexTypes") ? root.getAsJsonObject("complexTypes") : null;
                 for (String key : BACKUP_KEYS) {
+                    boolean isSubKey = key.equals(HawkConfig.SUBSCRIPTIONS);
+                    if (isSubKey ? !wantSubs : !wantSettings) {
+                        continue;
+                    }
                     // 首页站点跟随当前影视源：合并模式下当前源保持本机不变，HOME_API 也必须一起保留，
                     // 否则会被写成发送端配置里的站点 key，而本机配置中可能根本没有这个站点。
                     if (mode == ImportMode.MERGE && key.equals(HawkConfig.HOME_API)) {
@@ -350,6 +442,7 @@ public class BackupManager {
                                 String raw = settings.get(key).getAsString();
                                 raw = restoreLocalFile(raw, lf, "localsources");
                                 Hawk.put(key, raw);
+                                result.settingsApplied = true;
                             } catch (Exception e) {
                                 e.printStackTrace();
                             }
@@ -375,6 +468,7 @@ public class BackupManager {
                                     Object obj = new Gson().fromJson(p.getAsString(), c);
                                     if (obj != null) {
                                         Hawk.put(key, obj);
+                                        result.settingsApplied = true;
                                     }
                                 } catch (Exception e) {
                                     e.printStackTrace();
@@ -399,6 +493,7 @@ public class BackupManager {
                             } else {
                                 Hawk.put(key, p.getAsString());
                             }
+                            result.settingsApplied = true;
                         } catch (Exception e) {
                             e.printStackTrace();
                         }
@@ -406,7 +501,7 @@ public class BackupManager {
                 }
                 // 单独恢复订阅源列表(值 + 类型标记一起写)。
                 // 兼容两种形态: 旧备份/其它实现可能把订阅存为 JSON 数组, 这里都能解析。
-                if (settings.has(HawkConfig.SUBSCRIPTIONS)) {
+                if (wantSubs && settings.has(HawkConfig.SUBSCRIPTIONS)) {
                     try {
                         com.google.gson.JsonElement subEl = settings.get(HawkConfig.SUBSCRIPTIONS);
                         java.lang.reflect.Type type = new TypeToken<ArrayList<Subscription>>() {
@@ -421,7 +516,9 @@ public class BackupManager {
                             if (mode == ImportMode.MERGE) {
                                 // 并集合并: 本机订阅一条不删，只追加发送端独有的条目；
                                 // 本地文件订阅在追加时才重建，避免为重复条目写出一堆无用文件。
-                                subStat = mergeSubscriptions(subs, lf);
+                                int[] st = mergeSubscriptions(subs, lf);
+                                result.subAdded = st[0];
+                                result.subDedup = st[1];
                             } else {
                                 // 本地订阅文件: 用打包进备份的内容在私有目录重建文件, 并重写 URL,
                                 // 否则同步/换机后订阅指向发送端私有路径(文件不存在)→ 加载报"无法读取本地配置文件"。
@@ -430,7 +527,9 @@ public class BackupManager {
                                 }
                                 // 覆盖导入同样去掉完全重复的条目（发送端列表自己可能带着历史重复）
                                 Hawk.put(HawkConfig.SUBSCRIPTIONS, dedupSubscriptions(subs));
+                                result.subAdded = subs.size();
                             }
+                            result.settingsApplied = true;
                         }
                     } catch (Exception e) {
                         e.printStackTrace();
@@ -444,18 +543,84 @@ public class BackupManager {
                 // 两边历史合并后可能超过设置里的条数上限，按 updateTime 保留最新的 N 条，
                 // 避免数据库里堆积永远显示不出来的旧记录
                 trimHistoryToLimit();
-                lastImportSummary = "收藏新增 " + collectStat[0] + " 条、更新 " + collectStat[1] + " 条\n"
-                        + "历史新增 " + recordStat[0] + " 条、更新 " + recordStat[1] + " 条\n"
-                        + "订阅新增 " + subStat[0] + " 项"
-                        + (subStat[1] > 0 ? "、去重 " + subStat[1] + " 项" : "") + "\n"
-                        + "本机订阅源与原有记录已全部保留";
             }
-
-            return true;
+            result.summary = buildImportSummary(result);
+            lastImportSummary = result.summary;
+            return result;
         } catch (Exception e) {
             e.printStackTrace();
-            return false;
+            result.failed = true;
+            return result;
         }
+    }
+
+    /** 汇总一句人话结果，供同步弹窗展示 */
+    private static String buildImportSummary(ImportResult r) {
+        StringBuilder sb = new StringBuilder();
+        if (r.collectAdded > 0 || r.collectUpdated > 0) {
+            appendLine(sb, "收藏：新增 " + r.collectAdded + " 条、更新 " + r.collectUpdated + " 条");
+        }
+        if (r.recordAdded > 0 || r.recordUpdated > 0) {
+            appendLine(sb, "历史：新增 " + r.recordAdded + " 条、更新 " + r.recordUpdated + " 条");
+        }
+        if (r.subAdded > 0 || r.subDedup > 0) {
+            appendLine(sb, "订阅：新增 " + r.subAdded + " 项"
+                    + (r.subDedup > 0 ? "、去重 " + r.subDedup + " 项" : ""));
+        }
+        if (r.settingsApplied) {
+            appendLine(sb, "设置：已按对方配置写入");
+        }
+        return sb.toString();
+    }
+
+    private static void appendLine(StringBuilder sb, String line) {
+        if (sb.length() > 0) {
+            sb.append('\n');
+        }
+        sb.append(line);
+    }
+
+    /** 覆盖模式：清空收藏后整表写入，返回是否被中途取消 */
+    private static boolean replaceCollects(JsonArray arr, ImportProgress progress) {
+        AppDataManager.get().getVodCollectDao().deleteAll();
+        for (int i = 0; i < arr.size(); i++) {
+            if (progress != null && progress.isCancelled()) {
+                return true;
+            }
+            JsonObject obj = arr.get(i).getAsJsonObject();
+            VodCollect c = new VodCollect();
+            c.sourceKey = obj.has("sourceKey") ? obj.get("sourceKey").getAsString() : "";
+            c.vodId = obj.has("vodId") ? obj.get("vodId").getAsString() : "";
+            c.name = obj.has("name") ? obj.get("name").getAsString() : "";
+            c.pic = obj.has("pic") ? obj.get("pic").getAsString() : "";
+            c.updateTime = obj.has("updateTime") ? obj.get("updateTime").getAsLong() : 0;
+            AppDataManager.get().getVodCollectDao().insert(c);
+            if (progress != null && (i % 20 == 0 || i == arr.size() - 1)) {
+                progress.onProgress(SCOPE_COLLECTS, i + 1, arr.size());
+            }
+        }
+        return false;
+    }
+
+    /** 覆盖模式：清空历史后整表写入，返回是否被中途取消 */
+    private static boolean replaceRecords(JsonArray arr, ImportProgress progress) {
+        AppDataManager.get().getVodRecordDao().deleteAll();
+        for (int i = 0; i < arr.size(); i++) {
+            if (progress != null && progress.isCancelled()) {
+                return true;
+            }
+            JsonObject obj = arr.get(i).getAsJsonObject();
+            VodRecord r = new VodRecord();
+            r.sourceKey = obj.has("sourceKey") ? obj.get("sourceKey").getAsString() : "";
+            r.vodId = obj.has("vodId") ? obj.get("vodId").getAsString() : "";
+            r.updateTime = obj.has("updateTime") ? obj.get("updateTime").getAsLong() : 0;
+            r.dataJson = obj.has("dataJson") ? obj.get("dataJson").getAsString() : "";
+            AppDataManager.get().getVodRecordDao().insert(r);
+            if (progress != null && (i % 20 == 0 || i == arr.size() - 1)) {
+                progress.onProgress(SCOPE_RECORDS, i + 1, arr.size());
+            }
+        }
+        return false;
     }
 
     // ============================ 合并导入（局域网设备同步） ============================
@@ -485,9 +650,9 @@ public class BackupManager {
      * 合并收藏：本机独有的全部保留；两边都有的按 updateTime 取较新的一条。
      * 用 Map 先按 (sourceKey, vodId) 建索引，避免表上没有唯一约束时插出重复海报。
      *
-     * @return {新增条数, 更新条数}
+     * @return {新增条数, 更新条数, 是否被取消}
      */
-    private static int[] mergeCollects(JsonArray arr) {
+    private static int[] mergeCollects(JsonArray arr, ImportProgress progress) {
         VodCollectDao dao = AppDataManager.get().getVodCollectDao();
         Map<String, VodCollect> local = new HashMap<>();
         List<VodCollect> all = dao.getAll();
@@ -498,7 +663,13 @@ public class BackupManager {
         }
         int added = 0;
         int updated = 0;
-        for (int i = 0; i < arr.size(); i++) {
+        int cancelled = 0;
+        int total = arr.size();
+        for (int i = 0; i < total; i++) {
+            if (progress != null && progress.isCancelled()) {
+                cancelled = 1;
+                break;
+            }
             try {
                 JsonObject obj = arr.get(i).getAsJsonObject();
                 String sk = jsonStr(obj, "sourceKey");
@@ -531,16 +702,19 @@ public class BackupManager {
             } catch (Exception e) {
                 e.printStackTrace();
             }
+            if (progress != null && (i % 5 == 0 || i == total - 1)) {
+                progress.onProgress(SCOPE_COLLECTS, i + 1, total);
+            }
         }
-        return new int[]{added, updated};
+        return new int[]{added, updated, cancelled};
     }
 
     /**
      * 合并历史记录：同一部影片取 updateTime 较新的一条（播放进度、看到第几集都在 dataJson 里）。
      *
-     * @return {新增条数, 更新条数}
+     * @return {新增条数, 更新条数, 是否被取消}
      */
-    private static int[] mergeRecords(JsonArray arr) {
+    private static int[] mergeRecords(JsonArray arr, ImportProgress progress) {
         VodRecordDao dao = AppDataManager.get().getVodRecordDao();
         Map<String, VodRecord> local = new HashMap<>();
         List<VodRecord> all = dao.getAll(100000);
@@ -551,7 +725,13 @@ public class BackupManager {
         }
         int added = 0;
         int updated = 0;
-        for (int i = 0; i < arr.size(); i++) {
+        int cancelled = 0;
+        int total = arr.size();
+        for (int i = 0; i < total; i++) {
+            if (progress != null && progress.isCancelled()) {
+                cancelled = 1;
+                break;
+            }
             try {
                 JsonObject obj = arr.get(i).getAsJsonObject();
                 String sk = jsonStr(obj, "sourceKey");
@@ -580,8 +760,11 @@ public class BackupManager {
             } catch (Exception e) {
                 e.printStackTrace();
             }
+            if (progress != null && (i % 5 == 0 || i == total - 1)) {
+                progress.onProgress(SCOPE_RECORDS, i + 1, total);
+            }
         }
-        return new int[]{added, updated};
+        return new int[]{added, updated, cancelled};
     }
 
     /** 合并后按设置里的「历史记录条数」上限裁剪，保留最新的 N 条 */

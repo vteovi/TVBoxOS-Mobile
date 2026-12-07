@@ -32,7 +32,7 @@ public class Utils {
         // 目标列宽由用户在设置页选择的海报尺寸决定
         int posterSize = Hawk.get(HawkConfig.POSTER_SIZE, 1);
         float targetColWidth;
-        if (Hawk.get(HawkConfig.LANDSCAPE_CARD, false)) {
+        if (PosterStyleHelper.isLandscape()) {
             // 横版 16:9 卡片：列宽放大，手机竖屏一行一张(整行宽)，平板按宽度自动排 2-3 列
             // 0 小=300dp  1 中=400dp(默认)  2 大=720dp(手机上整行一张,平板 2 列)
             switch (posterSize) {

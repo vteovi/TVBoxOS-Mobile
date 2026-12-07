@@ -15,6 +15,7 @@ import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.angcyo.tablayout.DslTabLayout
 import com.angcyo.tablayout.DslTabLayoutConfig
@@ -33,6 +34,7 @@ import com.github.tvbox.osc.databinding.ActivityFastSearchBinding
 import com.github.tvbox.osc.event.RefreshEvent
 import com.github.tvbox.osc.event.ServerEvent
 import com.github.tvbox.osc.ui.adapter.FastSearchAdapter
+import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.ui.adapter.SearchWordAdapter
 import com.github.tvbox.osc.ui.dialog.SearchCheckboxDialog
 import com.github.tvbox.osc.ui.dialog.SearchSuggestionsDialog
@@ -162,7 +164,8 @@ class FastSearchActivity : BaseVbActivity<ActivityFastSearchBinding>(), TextWatc
                     filterResult(tvItem.text.toString())
                 }
         }
-        mBinding.mGridView.setHasFixedSize(true)
+        // 瀑布流的卡片高度随图片变化，不能用 hasFixedSize（否则图片加载完不会重新测量，高度会错乱）
+        mBinding.mGridView.setHasFixedSize(!PosterStyleHelper.isWaterfall())
         mBinding.mGridView.setLayoutManager(newResultLayoutManager())
         mBinding.mGridView.adapter = searchAdapter
         searchAdapter.setOnItemClickListener { _, view, position ->
@@ -215,11 +218,13 @@ class FastSearchActivity : BaseVbActivity<ActivityFastSearchBinding>(), TextWatc
      * - 列表模式：单列左图右文条目。
      */
     private fun newResultLayoutManager(): RecyclerView.LayoutManager {
-        return if (cardMode) {
-            GridLayoutManager(this, Utils.getPosterSpanCount(this))
-        } else {
-            LinearLayoutManager(this)
+        if (!cardMode) return LinearLayoutManager(this)
+        val span = Utils.getPosterSpanCount(this).coerceAtLeast(1)
+        // 瀑布流：卡片高度不定，用 StaggeredGridLayoutManager；其余样式用普通网格
+        if (PosterStyleHelper.isWaterfall()) {
+            return StaggeredGridLayoutManager(span, StaggeredGridLayoutManager.VERTICAL)
         }
+        return GridLayoutManager(this, span)
     }
 
     /** 切换「卡片 / 列表」显示方式，并把选择记住，下次进搜索页继续用这种 */
@@ -253,6 +258,8 @@ class FastSearchActivity : BaseVbActivity<ActivityFastSearchBinding>(), TextWatc
     private fun updateGridSpan(recyclerView: RecyclerView, spanCount: Int) {
         val layoutManager = recyclerView.layoutManager
         if (layoutManager is GridLayoutManager && layoutManager.spanCount != spanCount) {
+            layoutManager.spanCount = spanCount
+        } else if (layoutManager is StaggeredGridLayoutManager && layoutManager.spanCount != spanCount) {
             layoutManager.spanCount = spanCount
         }
     }

@@ -170,33 +170,249 @@ public class ApiConfig {
         return new String[]{configUrl, tempKey};
     }
 
+    /** 订阅检测结果回调 */
+    public interface ConfigCheckCallback {
+        void onResult(boolean ok, String detail);
+    }
+
+    private static class CheckOutcome {
+        final boolean ok;
+        final String detail;
+
+        CheckOutcome(boolean ok, String detail) {
+            this.ok = ok;
+            this.detail = detail;
+        }
+    }
+
+    /**
+     * 按 TVBox 自己加载订阅的方式检测一个地址是否可用。
+     *
+     * <p>与 {@link #loadConfig} 走完全相同的链路：同样的地址修正（{@code clan://}、{@code ;pk;} 密钥、
+     * 缺 scheme 补 http）、同样的 UA/Accept、同样的 {@link #FindResult} 解密（AES/CBC、base64、HTML 包裹）
+     * 与相对路径修正；拿到内容后再按 {@code parseJson} 的硬性字段要求校验。
+     * 区别只有一点：只读不写 —— 不写缓存、不改当前正在使用的站点列表。</p>
+     */
+    public void checkConfig(final String apiUrl, final ConfigCheckCallback callback) {
+        if (callback == null) return;
+        if (TextUtils.isEmpty(apiUrl)) {
+            callback.onResult(false, "地址为空");
+            return;
+        }
+        if (apiUrl.startsWith("assets://")) {
+            try {
+                String json = readAssetConfig(apiUrl.substring("assets://".length()));
+                CheckOutcome outcome = validateConfigContent(json);
+                callback.onResult(outcome.ok, outcome.detail);
+            } catch (Throwable th) {
+                callback.onResult(false, "读取内置配置失败");
+            }
+            return;
+        }
+        if (apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
+            try {
+                String json = readContentConfig(Uri.parse(apiUrl));
+                CheckOutcome outcome = validateConfigContent(json);
+                callback.onResult(outcome.ok, outcome.detail);
+            } catch (Throwable th) {
+                callback.onResult(false, "无法读取本地配置文件");
+            }
+            return;
+        }
+        String[] resolved = resolveConfigUrl(apiUrl);
+        final String configUrl = resolved[0];
+        final String configKey = resolved[1];
+        OkGo.<String>get(configUrl)
+                // 检测要能及时止损: 默认超时下, 几个挂掉的地址就能把整轮检测拖上几分钟
+                .client(com.github.catvod.net.OkHttp.client(8000))
+                .headers("User-Agent", userAgent)
+                .headers("Accept", requestAccept)
+                .execute(new AbsCallback<String>() {
+                    @Override
+                    public String convertResponse(okhttp3.Response response) throws Throwable {
+                        String result = "";
+                        if (response.body() != null) {
+                            result = FindResult(response.body().string(), configKey);
+                        }
+                        if (apiUrl.startsWith("clan")) {
+                            result = clanContentFix(clanToAddress(apiUrl), result);
+                        }
+                        // 假相对路径：和正式加载一样先修正，否则 "./xxx" 之类的地址会被判成无效 JSON
+                        return fixContentPath(apiUrl, result);
+                    }
+
+                    @Override
+                    public void onSuccess(Response<String> response) {
+                        CheckOutcome outcome = validateConfigContent(response.body());
+                        callback.onResult(outcome.ok, outcome.detail);
+                    }
+
+                    @Override
+                    public void onError(Response<String> response) {
+                        super.onError(response);
+                        callback.onResult(false, describeCheckError(response));
+                    }
+                });
+    }
+
+    private String describeCheckError(Response<String> response) {
+        int code = response.code();
+        if (code > 0) return "HTTP " + code;
+        Throwable th = response.getException();
+        if (th instanceof java.net.SocketTimeoutException) return "连接超时";
+        if (th instanceof java.net.UnknownHostException) return "域名无法解析";
+        if (th instanceof javax.net.ssl.SSLException) return "HTTPS 证书错误";
+        return "连接失败";
+    }
+
+    /**
+     * 按 parseJson 的硬性要求校验配置内容。
+     *
+     * <p>parseJson 里 site 的 key/name/type/api 都是直接 getAsString()/getAsInt()，
+     * 少一个就抛异常、整份配置加载失败；这里逐项对齐，避免"有 sites 就算可用"的误判。</p>
+     */
+    private CheckOutcome validateConfigContent(String content) {
+        if (content == null || content.trim().isEmpty()) {
+            return new CheckOutcome(false, "内容为空");
+        }
+        JsonObject info;
+        try {
+            info = new Gson().fromJson(content, JsonObject.class);
+        } catch (Throwable th) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        if (info == null) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        int lineCount = jsonArraySize(info, "urls");
+        int storeCount = jsonArraySize(info, "storeHouse");
+        int siteCount = jsonArraySize(info, "sites");
+        if (siteCount == 0) {
+            // 多线路/多仓地址在订阅页导入时会被展开成独立订阅，这里只确认结构完整
+            if (lineCount > 0) return new CheckOutcome(true, "多线路（" + lineCount + " 条线路）");
+            if (storeCount > 0) return new CheckOutcome(true, "多仓（" + storeCount + " 个源）");
+            return new CheckOutcome(false, "缺少 sites（TVBox 无法解析）");
+        }
+        int valid = 0;
+        int broken = 0;
+        JsonArray sites = info.get("sites").getAsJsonArray();
+        for (JsonElement element : sites) {
+            if (!element.isJsonObject()) {
+                broken++;
+                continue;
+            }
+            JsonObject site = element.getAsJsonObject();
+            boolean typeOk = site.has("type") && site.get("type").isJsonPrimitive()
+                    && site.get("type").getAsJsonPrimitive().isNumber();
+            if (!hasText(site, "key") || !hasText(site, "name") || !hasText(site, "api") || !typeOk) {
+                broken++;
+                continue;
+            }
+            valid++;
+        }
+        if (valid == 0) {
+            return new CheckOutcome(false, "sites 里没有可用的源（缺 key/name/type/api）");
+        }
+        StringBuilder detail = new StringBuilder("可用（").append(valid).append(" 个源");
+        if (broken > 0) detail.append("，").append(broken).append(" 个缺字段");
+        detail.append("）");
+        return new CheckOutcome(true, detail.toString());
+    }
+
+    private static int jsonArraySize(JsonObject info, String key) {
+        JsonElement element = info.get(key);
+        if (element == null || !element.isJsonArray()) return 0;
+        return element.getAsJsonArray().size();
+    }
+
+    private static boolean hasText(JsonObject obj, String key) {
+        JsonElement element = obj.get(key);
+        return element != null && element.isJsonPrimitive()
+                && !element.getAsString().trim().isEmpty();
+    }
+
     /**
      * 预取某个订阅的配置和它依赖的爬虫 jar，只写本地缓存，不解析、不动当前界面用的站点列表。
      *
      * <p>用户在订阅页选中另一个订阅时调用：等他从订阅页回到首页，配置和 jar 都已经在本地，
      * 首页只需要解析缓存 + 加载 dex，不用再等一次几 MB 的下载。这是「切了订阅还要慢几秒」的主因。
      */
+    /**
+     * 预取的进度回调。所有回调都在主线程，可以直接更新界面。
+     */
+    public interface PrefetchCallback {
+        /** 阶段变化，例如「正在下载订阅配置…」 */
+        void onPrefetchProgress(String stage);
+
+        /**
+         * 预取结束。success=false 时 message 是失败原因；
+         * success=true 但 message 非空，表示「配置可用，但有需要提示的细节」。
+         */
+        void onPrefetchDone(boolean success, String message);
+    }
+
+    /** 预取回调统一回到主线程，调用方不必自己切 */
+    private static final android.os.Handler PREFETCH_MAIN =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
     public void prefetchConfig(final String apiUrl) {
-        if (TextUtils.isEmpty(apiUrl)) return;
-        if (apiUrl.startsWith("assets://") || apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
-            return; // 本地/内置配置，没有下载成本
+        prefetchConfig(apiUrl, null);
+    }
+
+    public void prefetchConfig(final String apiUrl, final PrefetchCallback callback) {
+        if (TextUtils.isEmpty(apiUrl)) {
+            notifyPrefetchDone(callback, false, "订阅地址为空");
+            return;
         }
+        if (apiUrl.startsWith("assets://") || apiUrl.startsWith("content://") || apiUrl.startsWith("file://")) {
+            notifyPrefetchDone(callback, true, "本地订阅无需下载"); // 本地/内置配置，没有下载成本
+            return;
+        }
+        notifyPrefetchProgress(callback, "正在下载订阅配置…");
         // 调用方是订阅列表的点击回调（主线程）：磁盘读写、md5、json 解析一律挪到后台
         jarLoadExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                doPrefetchConfig(apiUrl);
+                doPrefetchConfig(apiUrl, callback);
             }
         });
     }
 
-    private void doPrefetchConfig(String apiUrl) {
+    private static void notifyPrefetchProgress(final PrefetchCallback callback, final String stage) {
+        if (callback == null) return;
+        PREFETCH_MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    callback.onPrefetchProgress(stage);
+                } catch (Throwable ignore) {
+                }
+            }
+        });
+    }
+
+    private static void notifyPrefetchDone(final PrefetchCallback callback, final boolean success,
+                                           final String message) {
+        if (callback == null) return;
+        PREFETCH_MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    callback.onPrefetchDone(success, message);
+                } catch (Throwable ignore) {
+                }
+            }
+        });
+    }
+
+    private void doPrefetchConfig(final String apiUrl, final PrefetchCallback callback) {
         final String cacheName = MD5.encode(apiUrl);
         final File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName);
         final File meta = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName + ".meta");
         if (cache.exists() && cache.length() > 0) {
             // 配置已经缓存过（以前用过这个订阅），那就只预热它依赖的 jar
-            prefetchSpiderJar(readTextFile(cache));
+            notifyPrefetchProgress(callback, "已有本地缓存，正在准备爬虫…");
+            prefetchSpiderJar(readTextFile(cache), callback);
             return;
         }
         String[] resolved = resolveConfigUrl(apiUrl);
@@ -211,12 +427,17 @@ public class ApiConfig {
                     public void onSuccess(Response<String> response) {
                         try {
                             String json = response.body();
-                            if (TextUtils.isEmpty(json)) return;
+                            if (TextUtils.isEmpty(json)) {
+                                notifyPrefetchDone(callback, false, "订阅内容为空");
+                                return;
+                            }
                             writeConfigCache(cache, json);
                             writeCacheMeta(meta, MD5.string2MD5(json), System.currentTimeMillis());
-                            prefetchSpiderJar(json);
+                            notifyPrefetchProgress(callback, "配置已下载，正在准备爬虫…");
+                            prefetchSpiderJar(json, callback);
                         } catch (Throwable th) {
                             th.printStackTrace();
+                            notifyPrefetchDone(callback, false, "订阅解析失败");
                         }
                     }
 
@@ -224,6 +445,12 @@ public class ApiConfig {
                     public void onError(Response<String> response) {
                         super.onError(response);
                         // 预取失败无所谓：回到首页后正式加载会再试一次
+                        String msg = "网络请求失败";
+                        try {
+                            if (response != null && response.code() > 0) msg = "HTTP " + response.code();
+                        } catch (Throwable ignore) {
+                        }
+                        notifyPrefetchDone(callback, false, msg);
                     }
 
                     @Override
@@ -247,17 +474,33 @@ public class ApiConfig {
      * 所以回到首页时加载这一步直接命中缓存，省掉一次几 MB 的下载。
      * 下载同样先落临时文件再改名，成功与否都不影响正式流程。
      */
-    private void prefetchSpiderJar(String configJson) {
-        if (TextUtils.isEmpty(configJson)) return;
+    private void prefetchSpiderJar(String configJson, final PrefetchCallback callback) {
+        if (TextUtils.isEmpty(configJson)) {
+            notifyPrefetchDone(callback, true, "");
+            return;
+        }
         try {
             JsonObject info = new Gson().fromJson(configJson, JsonObject.class);
-            if (info == null) return;
+            if (info == null) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             String spiderStr = DefaultConfig.safeJsonString(info, "spider", "");
-            if (TextUtils.isEmpty(spiderStr)) return;
+            if (TextUtils.isEmpty(spiderStr)) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             String jarUrl = spiderStr.split(";md5;")[0].trim();
-            if (!jarUrl.startsWith("http")) return; // img+/空地址交给正式加载逻辑处理
+            if (!jarUrl.startsWith("http")) { // img+/空地址交给正式加载逻辑处理
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
             final File jar = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
-            if (jar.exists() && jar.length() > 0) return;
+            if (jar.exists() && jar.length() > 0) {
+                notifyPrefetchDone(callback, true, "");
+                return;
+            }
+            notifyPrefetchProgress(callback, "正在下载爬虫程序…");
             final File tmp = new File(jar.getAbsolutePath() + ".prefetch.tmp");
             OkGo.<File>get(jarUrl)
                     .headers("User-Agent", userAgent)
@@ -284,19 +527,24 @@ public class ApiConfig {
                         @Override
                         public void onSuccess(Response<File> response) {
                             File f = response.body();
-                            if (f == null || !f.exists() || f.length() <= 0) return;
-                            if (jar.exists()) jar.delete();
-                            if (!f.renameTo(jar)) f.delete();
+                            if (f != null && f.exists() && f.length() > 0) {
+                                if (jar.exists()) jar.delete();
+                                if (!f.renameTo(jar)) f.delete();
+                            }
+                            notifyPrefetchDone(callback, true, "");
                         }
 
                         @Override
                         public void onError(Response<File> response) {
                             super.onError(response);
                             if (tmp.exists()) tmp.delete();
+                            // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
+                            notifyPrefetchDone(callback, true, "爬虫下载失败，首次加载时会重试");
                         }
                     });
         } catch (Throwable th) {
             th.printStackTrace();
+            notifyPrefetchDone(callback, true, "");
         }
     }
 
@@ -416,6 +664,10 @@ public class ApiConfig {
                             // 内容没变：跳过重新解析，不打扰 UI（cacheHit 时尤其重要，避免无谓闪烁）
                             if (cacheHit && hash != null && hash.equals(cachedHash)) {
                                 writeCacheMeta(meta, hash, System.currentTimeMillis());
+                                // 缓存那次回调可能被调用方丢掉（Activity 暂停、Fragment 重建），
+                                // 内容没变时这里再补一次结果：保证调用方总能收到一次"最终"回调，
+                                // 不会永远停在加载中。重复回调是幂等的（只是按内存里的配置重绘）。
+                                callback.success(true);
                                 return;
                             }
                             parseJson(apiUrl, json);
@@ -440,7 +692,9 @@ public class ApiConfig {
                     public void onError(Response<String> response) {
                         super.onError(response);
                         if (cacheHit) {
-                            // 已用本地缓存快速回调过，网络失败不影响 UI
+                            // 已用本地缓存快速回调过，网络失败不影响 UI。
+                            // 同样再补一次 success：万一前面那次回调被丢掉，界面也能靠缓存恢复。
+                            callback.success(true);
                             return;
                         }
                         if (cache.exists()) {
@@ -1251,6 +1505,27 @@ public class ApiConfig {
 
     public String getSpider() {
         return spider;
+    }
+
+    /**
+     * 当前订阅的全局蜘蛛是否已经加载好。
+     *
+     * <p>冷启动时首页会先用缓存标签把分栏画出来，这时 jar 可能还在下载/dex 优化，
+     * {@link #getCSP} 返回的是 SpiderNull —— 此时发列表请求必然空手而归，
+     * 用户看到的就是「有标签、点进去一片空白，时好时坏」。
+     *
+     * <p>源自带 jar（site.jar）的情况由 {@link JarLoader#getSpider} 自己同步下载，
+     * 这里不拦，避免误判成"没就绪"一直等。
+     */
+    public boolean isSpiderReady(SourceBean sourceBean) {
+        if (sourceBean != null && !TextUtils.isEmpty(sourceBean.getJar())) return true;
+        if (TextUtils.isEmpty(spider)) return true;
+        return jarLoader.hasLoader("main");
+    }
+
+    /** 是否正在下载/加载蜘蛛 jar（首页分栏据此决定"再等一会儿"还是直接发请求） */
+    public boolean isSpiderLoading() {
+        return !jarLoadTasks.isEmpty();
     }
 
     public Spider getCSP(SourceBean sourceBean) {

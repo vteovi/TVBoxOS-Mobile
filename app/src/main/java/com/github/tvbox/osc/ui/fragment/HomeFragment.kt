@@ -38,6 +38,7 @@ import com.github.tvbox.osc.ui.dialog.SelectDialog
 import com.github.tvbox.osc.ui.dialog.TipDialog
 import com.github.tvbox.osc.util.DefaultConfig
 import com.github.tvbox.osc.util.HawkConfig
+import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.Utils
 import com.github.tvbox.osc.viewmodel.SourceViewModel
 import com.lxj.xpopup.XPopup
@@ -111,6 +112,31 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         }
     }
 
+    /**
+     * 冷启动白屏自愈：真到了要自动重载的地步，一个进程只做一次，避免反复重建首页。
+     */
+    private var blankRecovered = false
+    private var firstResume = true
+
+    /**
+     * 冷启动兜底：配置/分栏的回调一旦丢了（Activity 被暂停、缓存命中后网络返回内容没变而
+     * 不再回调等），首页就会一直空着，只能靠用户长按左上角手动刷新。
+     * 这里等一段时间还没有任何分栏，就自动走一次「和长按刷新完全相同」的重载（带缓存重建首页）。
+     */
+    private val blankWatchdogTask = Runnable {
+        if (fragments.isNotEmpty() || !isAdded || isDetached) return@Runnable
+        if (sortDataReady || blankRecovered) return@Runnable
+        blankRecovered = true
+        ToastUtils.showShort("正在重新加载数据源…")
+        refreshHomeSources()
+    }
+
+    private fun scheduleBlankWatchdog() {
+        if (fragments.isNotEmpty()) return
+        mHandler.removeCallbacks(blankWatchdogTask)
+        mHandler.postDelayed(blankWatchdogTask, BLANK_WATCHDOG_MS)
+    }
+
     var errorTipDialog: TipDialog? = null
 
     /**
@@ -122,30 +148,54 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     override fun init() {
         ControlManager.get().startServer()
         mBinding.nameContainer.setOnClickListener {
-            if (dataInitOk && jarInitOk) {
+            // 只要内存里有源列表就允许切。原来要求 dataInitOk && jarInitOk 都为 true，
+            // 但这两个只是初始化过程中的状态：订阅里有一个源的 jar 下载失败/一直重试，
+            // 标志就停在 false，点数据源名字只会反复弹「数据源未加载」，
+            // 明明还有别的源却一个都换不了 —— 而换源恰恰是这种情况下唯一的办法。
+            if (!configMatchesCurrentSubscription()) {
+                // 新订阅的配置还没解析完，列表里还是旧订阅的源，这时候切了也没意义
+                ToastUtils.showShort("订阅正在加载，稍等再切换")
+                initData()
+                return@setOnClickListener
+            }
+            val sites = ApiConfig.get().sourceBeanList
+            if (sites != null && sites.isNotEmpty()) {
                 showSiteSwitch()
+                if (!dataInitOk || !jarInitOk) {
+                    ToastUtils.showShort("部分数据源还在加载，切过去会自动重新加载")
+                }
             } else {
-                ToastUtils.showShort("数据源未加载，长按刷新或切换订阅")
+                ToastUtils.showShort("源列表为空，长按刷新或去订阅管理切换订阅")
             }
         }
         mBinding.nameContainer.setOnLongClickListener {
             refreshHomeSources()
             true
         }
-        // 手机布局：右下角浮动搜索按钮；平板/大屏布局（layout-sw600dp）：顶部右上角长条搜索框。
-        // 两个入口互斥存在，用安全调用 + findViewById 判空，避免另一套布局上 NPE。
-        mBinding.btnSearch?.setOnClickListener {
-            jumpActivity(FastSearchActivity::class.java)
-        }
+        // 搜索入口一：顶栏那个控件。手机（默认布局）是图标按钮（原来是整条搜索框，窄屏太占地方），
+        // 平板/大屏（layout-sw600dp）仍是整条搜索框。两者共用 @+id/search，这里用 findViewById 判空，
+        // 避免 ViewBinding 按默认布局生成类型后，在另一套布局上找不到控件而 NPE。
         mBinding.root.findViewById<View>(R.id.search)?.setOnClickListener {
             jumpActivity(FastSearchActivity::class.java)
         }
+        // 搜索入口二：右下角圆形浮动按钮，只在手机布局里有（大屏布局没有这个 id），所以用安全调用判空。
+        mBinding.btnSearch?.setOnClickListener {
+            jumpActivity(FastSearchActivity::class.java)
+        }
+        // 视图切换按钮（设置里开启后才显示）：点按循环切换海报样式，长按选海报尺寸
+        mBinding.ivViewSwitch.setOnClickListener { togglePosterStyle() }
+        mBinding.ivViewSwitch.setOnLongClickListener {
+            showPosterSizeMenu()
+            true
+        }
+        updateViewSwitch()
         setLoadSir(mBinding.contentLayout)
         initViewModel()
         // 先把缓存/占位的分栏画出来，不等接口和蜘蛛。
         // 老机型、弱网、源站慢的时候之前是整屏空白一直等，现在至少立刻有内容
         renderTabsPlaceholder()
         initData()
+        scheduleBlankWatchdog()
     }
 
     /**
@@ -166,12 +216,23 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
             mHandler.removeCallbacks(sortTimeoutTask)
             sortDataReady = true
             showSuccess()
-            // 一个分栏都没拿到（蜘蛛还没就绪/接口超时）：自动重试一次，避免停在空页面
+            // 一个分栏都没拿到（蜘蛛还没就绪/接口超时）：分几次重试，避免停在空页面。
+            // 冷启动时 jar 走 dex 优化要好几秒，只重试一次（3s）经常还是空，
+            // 结果首页用缓存标签渲染、点进去却没内容，只能长按刷新重建。
             val sortList = absXml?.classes?.sortList
-            if ((sortList == null || sortList.isEmpty()) && sortRetryCount < 1) {
-                sortRetryCount++
-                mHandler.removeCallbacks(sortRetryTask)
-                mHandler.postDelayed(sortRetryTask, 3000L)
+            if (sortList == null || sortList.isEmpty()) {
+                if (sortRetryCount < 3) {
+                    val delay = when (sortRetryCount) {
+                        0 -> 3000L
+                        1 -> 8000L
+                        else -> 15000L
+                    }
+                    sortRetryCount++
+                    mHandler.removeCallbacks(sortRetryTask)
+                    mHandler.postDelayed(sortRetryTask, delay)
+                }
+            } else {
+                sortRetryCount = 0
             }
             val oldSortIds = mSortDataList.map { it.id }
             mSortDataList =
@@ -216,6 +277,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     private fun initData() {
         val mainActivity = mActivity as MainActivity
         onlyConfigChanged = mainActivity.useCacheConfig
+        // 冷启动白屏这类问题只能靠日志定位（用户侧看不到），把关键状态打出来
+        System.out.println("[home] initData dataInitOk=" + dataInitOk + " jarInitOk=" + jarInitOk
+                + " loaded=" + ApiConfig.get().loadedApiUrl + " want=" + Hawk.get(HawkConfig.API_URL, "")
+                + " tabs=" + mSortDataList.size + " fragments=" + fragments.size)
 
         // 内存里的站点列表不是当前订阅解析出来的（刚切过订阅、新配置还没解析完）：
         // 这时如果照常往下走，首页标签、站点推荐、聚合搜索用的都还是上一个订阅的源，
@@ -299,10 +364,12 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                 if (ApiConfig.get().spider.isEmpty()) {
                     jarInitOk = true
                 }
+                System.out.println("[home] loadConfig success spider=" + ApiConfig.get().spider)
                 mHandler.postDelayed({ initData() }, 50)
             }
 
             override fun error(msg: String) {
+                System.out.println("[home] loadConfig error " + msg)
                 if (msg.equals("-1", ignoreCase = true)) {
                     mHandler.post {
                         dataInitOk = true
@@ -316,32 +383,73 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         }, activity)
     }
 
-    private fun loadJar(){
-        if (!ApiConfig.get().spider.isNullOrEmpty()) {
-            ApiConfig.get().loadJar(
-                onlyConfigChanged,
-                ApiConfig.get().spider,
-                object : LoadConfigCallback {
-                    override fun success() {
-                        jarInitOk = true
-                        mHandler.postDelayed({
-                            if (!onlyConfigChanged) {
-                                queryHistory()
-                            }
-                            initData()
-                        }, 50)
-                    }
+    /**
+     * jar 加载超时兜底。
+     *
+     * <p>jar 下载卡住、或首次 dex 优化特别慢时，{@code jarInitOk} 会一直 false，
+     * 首页就停在「加载中」，点数据源也只弹「数据源未加载」。到点直接跳过，
+     * 让用户至少能看列表、能切到别的源。</p>
+     */
+    private val jarWatchdogTask = Runnable {
+        if (jarInitOk) return@Runnable
+        jarInitOk = true
+        ToastUtils.showShort("订阅源加载超时，先跳过（部分数据源可能不可用）")
+        initData()
+    }
 
-                    override fun retry() {}
-                    override fun error(msg: String) {
-                        jarInitOk = true
-                        mHandler.post {
-                            ToastUtils.showShort("更新订阅失败")
-                            initData()
-                        }
-                    }
-                })
+    private fun scheduleJarWatchdog() {
+        if (jarInitOk) return
+        mHandler.removeCallbacks(jarWatchdogTask)
+        mHandler.postDelayed(jarWatchdogTask, JAR_WATCHDOG_MS)
+    }
+
+    private fun loadJar(){
+        if (ApiConfig.get().spider.isNullOrEmpty()) {
+            // 没有全局 spider 不该停在「等 jar」这一步；走到这里说明状态没同步上，自愈一次
+            if (!jarInitOk) {
+                jarInitOk = true
+                mHandler.post { initData() }
+            }
+            return
         }
+        scheduleJarWatchdog()
+        ApiConfig.get().loadJar(
+            onlyConfigChanged,
+            ApiConfig.get().spider,
+            object : LoadConfigCallback {
+                override fun success() {
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.postDelayed({
+                        if (!onlyConfigChanged) {
+                            queryHistory()
+                        }
+                        initData()
+                    }, 50)
+                }
+
+                override fun retry() {
+                    // 以前这里是空实现：jar 返回「可重试」时 jarInitOk 不会置 true，
+                    // initData 也不会再被调用，首页就永远停在加载中——
+                    // 表现正是用户遇到的「点数据源一直提示数据源未加载，切不了源」。
+                    // 当成「这次没成功」往前走，至少还能看列表、还能换源。
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.post {
+                        ToastUtils.showShort("订阅源加载失败，部分数据源可能不可用")
+                        initData()
+                    }
+                }
+
+                override fun error(msg: String) {
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.post {
+                        ToastUtils.showShort("更新订阅失败")
+                        initData()
+                    }
+                }
+            })
     }
 
     private fun showTipDialog(msg: String) {
@@ -482,6 +590,7 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                 }
             //tab和vp绑定
             install(mBinding.mViewPager, mBinding.tabLayout, true)
+            if (fragments.isNotEmpty()) mHandler.removeCallbacks(blankWatchdogTask)
         }
     }
 
@@ -499,7 +608,103 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onPause() {
         super.onPause()
-        mHandler.removeCallbacksAndMessages(null)
+        // 只取消"超时/重试/自愈"这类定时任务，不清空整个消息队列：
+        // initData 是 postDelayed(50ms) 接着跑下一步的，清空队列会把它一起丢掉；
+        // 一旦此刻配置回调已经回来过（尤其缓存命中那次），首页就再没人重新初始化 ——
+        // 表现出来就是冷启动白屏、只有长按左上角刷新（重建 Activity）才能恢复。
+        mHandler.removeCallbacks(sortTimeoutTask)
+        mHandler.removeCallbacks(sortRetryTask)
+        mHandler.removeCallbacks(blankWatchdogTask)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 设置页可能刚改过「显示视图切换按钮」，回到首页时同步一下
+        updateViewSwitch()
+        if (firstResume) {
+            firstResume = false
+            return
+        }
+        // 回到前台仍然一个分栏都没有：重新走一遍初始化，不要再等用户长按刷新
+        if (fragments.isEmpty() && isAdded) {
+            mHandler.post { initData() }
+            scheduleBlankWatchdog()
+        }
+    }
+
+    /** 按设置显示/隐藏搜索框右侧的视图切换按钮，并同步当前样式的图标 */
+    private fun updateViewSwitch() {
+        val visible = Hawk.get(HawkConfig.SHOW_VIEW_SWITCH, false)
+        mBinding.ivViewSwitch.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            mBinding.ivViewSwitch.setImageResource(
+                PosterStyleHelper.iconRes(PosterStyleHelper.getStyle())
+            )
+        }
+    }
+
+    /** 点按按钮：竖向 → 横向 → 瀑布流 → 竖向 */
+    private fun togglePosterStyle() {
+        val next = PosterStyleHelper.nextStyle(PosterStyleHelper.getStyle())
+        PosterStyleHelper.setStyle(next)
+        updateViewSwitch()
+        applyPosterStyleToFragments()
+        ToastUtils.showShort("海报样式：${PosterStyleHelper.name(next)}")
+    }
+
+    /** 长按按钮：海报尺寸小/中/大（与设置页同一个选项） */
+    private fun showPosterSizeMenu() {
+        val current = Hawk.get(HawkConfig.POSTER_SIZE, 1)
+        val types = ArrayList<Int>()
+        types.add(0)
+        types.add(1)
+        types.add(2)
+        val dialog = SelectDialog<Int>(requireActivity())
+        dialog.setTip("海报尺寸")
+        dialog.setAdapter(object : SelectDialogInterface<Int?> {
+            override fun click(value: Int?, pos: Int) {
+                val size = value ?: 1
+                Hawk.put(HawkConfig.POSTER_SIZE, size)
+                // 列数变了，解码尺寸与网格都要按新布局重算
+                com.github.tvbox.osc.ui.adapter.GridAdapter.resetDecodeSize()
+                applyPosterStyleToFragments()
+            }
+
+            override fun getDisplay(value: Int?): String {
+                return when (value ?: 1) {
+                    0 -> "小"
+                    2 -> "大"
+                    else -> "中"
+                }
+            }
+        }, object : DiffUtil.ItemCallback<Int>() {
+            override fun areItemsTheSame(oldItem: Int, newItem: Int): Boolean {
+                return oldItem == newItem
+            }
+
+            override fun areContentsTheSame(oldItem: Int, newItem: Int): Boolean {
+                return oldItem == newItem
+            }
+        }, types, current)
+        dialog.show()
+    }
+
+    /**
+     * 样式/尺寸变了：只立即重排当前可见的分栏。
+     *
+     * 其他分栏各自记了样式版本号（PosterStyleHelper.styleGeneration），等切过去时再按新样式重建。
+     * 原来这里是「所有分栏一起重绑」，点一下按钮就要把好几个分栏的卡片全部重新绑定、重新解码，
+     * 就是切换时那一下卡顿的来源。
+     */
+    private fun applyPosterStyleToFragments() {
+        val current = mBinding.mViewPager.currentItem
+        val f = fragments.getOrNull(current) ?: return
+        // 第一个分栏是 UserFragment（豆瓣热播/站点推荐），和分类分栏用的是两套网格，
+        // 漏掉它就会出现「在首页点了切换，列数一点没变」
+        when (f) {
+            is GridFragment -> f.refreshPosterStyle()
+            is UserFragment -> f.refreshPosterStyle()
+        }
     }
 
     private fun showSiteSwitch() {
@@ -546,7 +751,15 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mHandler.removeCallbacksAndMessages(null)
         ControlManager.get().stopServer()
+    }
+
+    private companion object {
+        /** 超过这个时间还是一个分栏都没有，就认为初始化链条断了，自动重载一次 */
+        const val BLANK_WATCHDOG_MS = 15_000L
+        /** jar 超过这个时间还没回调（下载卡住/包体大、首次 dex 优化慢），先跳过等 jar 这一步 */
+        const val JAR_WATCHDOG_MS = 20_000L
     }
 
     private fun queryHistory() {

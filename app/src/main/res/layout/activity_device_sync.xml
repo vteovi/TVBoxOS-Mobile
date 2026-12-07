@@ -1,0 +1,486 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    tools:context=".ui.activity.DeviceSyncActivity">
+
+    <com.hjq.bar.TitleBar
+        android:id="@+id/title_bar"
+        android:layout_width="match_parent"
+        android:layout_height="45dp"
+        android:background="@android:color/transparent"
+        app:lineVisible="false"
+        app:title="设备同步"
+        app:titleColor="@color/text_foreground"
+        app:titleStyle="bold" />
+
+    <!-- 大屏时由代码把宽度收窄并居中，避免整行被拉得太长 -->
+    <LinearLayout
+        android:id="@+id/contentWrap"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="12dp"
+            android:text="两台设备连同一个 WiFi：一台开启共享，另一台连接同步"
+            android:textColor="@color/text_sub_foreground"
+            android:textSize="12sp" />
+
+        <!-- 页签：开启共享 / 连接同步 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingHorizontal="20dp">
+
+            <TextView
+                android:id="@+id/tabShare"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_sync_chip"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="开启共享"
+                android:textColor="@color/sync_chip_text"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/tabPull"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_sync_chip"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="连接同步"
+                android:textColor="@color/sync_chip_text"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/scrollBody"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:fillViewport="true"
+            android:overScrollMode="never"
+            android:scrollbars="none">
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <!-- ==================== 开启共享 ==================== -->
+                <LinearLayout
+                    android:id="@+id/paneShare"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="20dp"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="24dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="选择要共享的数据（对方只能拿到勾选的类别）"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/chipShareSubs"
+                            style="@style/SyncChip"
+                            android:text="订阅源" />
+
+                        <TextView
+                            android:id="@+id/chipShareSettings"
+                            style="@style/SyncChip"
+                            android:layout_marginStart="8dp"
+                            android:text="App 配置" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/chipShareCollects"
+                            style="@style/SyncChip"
+                            android:text="收藏" />
+
+                        <TextView
+                            android:id="@+id/chipShareRecords"
+                            style="@style/SyncChip"
+                            android:layout_marginStart="8dp"
+                            android:text="历史记录" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/btnShare"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="18dp"
+                        android:background="@drawable/bg_r_common_solid_primary"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="开启共享"
+                        android:textColor="@color/color_FFFFFF"
+                        android:textSize="15sp" />
+
+                    <LinearLayout
+                        android:id="@+id/llShareInfo"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:background="@drawable/bg_sync_panel"
+                        android:orientation="vertical"
+                        android:padding="12dp"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/tvShareState"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="正在共享，等待其他设备连接…"
+                            android:textColor="@color/check_ok"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvShareName"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="12.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvShareIp"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="12.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvSharePort"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="12.5sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:lineSpacingExtra="2dp"
+                            android:text="共享期间本页会自动保持屏幕常亮。数据在对方拉取时现导出，之后新增的收藏/记录也能同步。"
+                            android:textColor="@color/text_sub_foreground"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvShareHint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:lineSpacingExtra="2dp"
+                        android:text="开启后本机作为发送端，在局域网内广播自身。另一台设备用「连接同步」可自动发现本机，也可以手动输入上方 IP 连接。"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <!-- ==================== 连接同步 ==================== -->
+                <LinearLayout
+                    android:id="@+id/panePull"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="20dp"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="24dp"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="局域网内发现的设备"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnRefresh"
+                            android:layout_width="wrap_content"
+                            android:layout_height="32dp"
+                            android:background="@drawable/bg_r_common_stroke_primary"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="14dp"
+                            android:text="刷新"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="12.5sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvDeviceEmpty"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:lineSpacingExtra="2dp"
+                        android:text="暂无发现。请确认对方已点「开启共享」，且两台设备连的是同一个 WiFi。"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="11.5sp" />
+
+                    <LinearLayout
+                        android:id="@+id/llDevices"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="或直接输入对方 IP 和端口"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <EditText
+                            android:id="@+id/etIp"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_search_box"
+                            android:hint="例如 192.168.1.20"
+                            android:imeOptions="actionNext"
+                            android:inputType="text"
+                            android:paddingHorizontal="12dp"
+                            android:singleLine="true"
+                            android:textColor="@color/text_foreground"
+                            android:textColorHint="@color/text_sub_foreground"
+                            android:textSize="13sp" />
+
+                        <EditText
+                            android:id="@+id/etPort"
+                            android:layout_width="76dp"
+                            android:layout_height="42dp"
+                            android:layout_marginStart="8dp"
+                            android:background="@drawable/bg_search_box"
+                            android:gravity="center"
+                            android:hint="端口"
+                            android:imeOptions="actionDone"
+                            android:inputType="number"
+                            android:singleLine="true"
+                            android:text="9527"
+                            android:textColor="@color/text_foreground"
+                            android:textColorHint="@color/text_sub_foreground"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/btnTest"
+                        android:layout_width="match_parent"
+                        android:layout_height="38dp"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/bg_r_common_stroke_primary"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="测试连接（只探测端口，不导入数据）"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="12.5sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="选择要同步的数据"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/chipPullSubs"
+                            style="@style/SyncChip"
+                            android:text="订阅源" />
+
+                        <TextView
+                            android:id="@+id/chipPullSettings"
+                            style="@style/SyncChip"
+                            android:layout_marginStart="8dp"
+                            android:text="App 配置" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/chipPullCollects"
+                            style="@style/SyncChip"
+                            android:text="收藏" />
+
+                        <TextView
+                            android:id="@+id/chipPullRecords"
+                            style="@style/SyncChip"
+                            android:layout_marginStart="8dp"
+                            android:text="历史记录" />
+                    </LinearLayout>
+
+                    <CheckBox
+                        android:id="@+id/cbOverwrite"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:buttonTint="@color/colorPrimary"
+                        android:checked="false"
+                        android:text="覆盖本机数据（换机用：先清空本机收藏与历史）"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:lineSpacingExtra="2dp"
+                        android:text="默认只做合并：收藏/历史按更新时间取较新的一条，订阅源只追加本机没有的条目，本机正在用的影视源保持不变。"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="11sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btnSync"
+                            android:layout_width="0dp"
+                            android:layout_height="44dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_r_common_solid_primary"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="开始同步"
+                            android:textColor="@color/color_FFFFFF"
+                            android:textSize="15sp" />
+
+                        <TextView
+                            android:id="@+id/btnCancel"
+                            android:layout_width="92dp"
+                            android:layout_height="44dp"
+                            android:layout_marginStart="8dp"
+                            android:background="@drawable/bg_r_common_stroke_primary"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:text="取消"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="14sp"
+                            android:visibility="gone" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/llProgress"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/tvPhase"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:textColor="@color/text_sub_foreground"
+                            android:textSize="12sp" />
+
+                        <ProgressBar
+                            android:id="@+id/pbSync"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:max="100"
+                            android:progressTint="@color/colorPrimary" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/llResult"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/bg_sync_panel"
+                        android:orientation="vertical"
+                        android:padding="12dp"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:id="@+id/tvResult"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:lineSpacingExtra="3dp"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="12.5sp" />
+
+                        <TextView
+                            android:id="@+id/btnRelaunch"
+                            android:layout_width="wrap_content"
+                            android:layout_height="34dp"
+                            android:layout_marginTop="10dp"
+                            android:background="@drawable/bg_r_common_stroke_primary"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingHorizontal="14dp"
+                            android:text="重启应用使设置生效"
+                            android:textColor="@color/colorPrimary"
+                            android:textSize="12.5sp"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+            </FrameLayout>
+        </ScrollView>
+    </LinearLayout>
+</LinearLayout>

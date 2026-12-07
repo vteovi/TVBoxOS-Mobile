@@ -29,6 +29,8 @@
     <!--    警示黄色-->
     <color name="warn">#ffcb6b</color>
     <color name="red">#ff4444</color>
+    <!--    订阅检测可用状态（绿色），浅色主题下需要足够深才看得清-->
+    <color name="check_ok">#2E7D32</color>
 
     <color name="disable_text">#b3b3b3</color>
 
@@ -74,5 +76,8 @@
     <color name="color_99FFFFFF">#4D777373</color>
     <color name="color_59353744">#59353744</color>
     <color name="color_80FF0057">#66FF0057</color>
+
+    <!-- 设备同步弹窗里的信息面板底色（浅色：淡灰） -->
+    <color name="sync_panel_bg">#F4F5F7</color>
 
 </resources>

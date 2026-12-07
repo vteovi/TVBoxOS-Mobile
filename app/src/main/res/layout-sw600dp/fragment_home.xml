@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     平板/大屏（sw600dp）专用首页布局：
-    顶部是「数据源胶囊按钮 + 搜索框」，搜索框宽度用 weight 跟着屏幕伸缩（与手机布局一致），
-    右下角不再放浮动搜索按钮。
-    注意：两套布局现在都有 search，HomeFragment 里统一用 findViewById 访问（保留判空）；
-    浮动按钮 btn_search 只存在于默认布局，所以那边用 mBinding.btnSearch? 判空调用。
+    顶部是「数据源胶囊按钮 + 搜索框」，搜索框宽度用 weight 跟着屏幕伸缩。
+    手机（默认布局）那边窄屏放不下搜索框，改成了同 id 的搜索图标按钮；两边统一用
+    findViewById(R.id.search) 访问，ViewBinding 的类型按默认布局（ImageView）走也无妨。
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -71,6 +70,19 @@
             android:textColorHint="@color/text_sub_foreground"
             android:drawableTint="@color/text_sub_foreground"
             android:drawableRight="@drawable/ic_search_18" />
+
+        <!-- 视图切换：点按循环切换海报样式（竖向/横向/瀑布流），长按选海报尺寸。由设置控制显示 -->
+        <ImageView
+            android:id="@+id/iv_view_switch"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_search_box"
+            android:padding="8dp"
+            android:scaleType="fitCenter"
+            android:contentDescription="切换海报样式"
+            android:visibility="gone"
+            android:src="@drawable/ic_poster_portrait"
+            app:tint="@color/text_sub_foreground" />
 
     </LinearLayout>
 

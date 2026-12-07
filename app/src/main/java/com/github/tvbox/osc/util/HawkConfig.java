@@ -11,6 +11,10 @@ public class HawkConfig {
     public static final String EPG_URL = "epg_url";
     public static final String SHOW_PREVIEW = "show_preview";
     public static final String SUBSCRIPTIONS = "api_history";
+    /** 上一次订阅检测结果（JSON 字符串，元素含 url/state/ok/detail） */
+    public static final String SUBSCRIPTIONS_CHECK = "api_check_result";
+    /** 上一次订阅检测的完成时间与耗时，格式 "完成时间,耗时" */
+    public static final String SUBSCRIPTIONS_CHECK_TIME = "api_check_time";
     public static final String LIVE_HISTORY = "live_history";
     public static final String EPG_HISTORY = "epg_history";
     public static final String HOME_API = "home_api";
@@ -75,9 +79,17 @@ public class HawkConfig {
      */
     public static final String POSTER_SIZE = "poster_size";
     /**
-     * 横屏时是否使用横版(16:9)卡片
+     * 海报样式：0 竖向(2:3) 1 横向(16:9) 2 瀑布流(原始比例不裁切)。见 {@link PosterStyleHelper}
+     */
+    public static final String POSTER_STYLE = "poster_style";
+    /**
+     * 旧版「横版海报」开关，仅作为 {@link #POSTER_STYLE} 的兼容镜像保留
      */
     public static final String LANDSCAPE_CARD = "landscape_card";
+    /**
+     * 首页搜索框右侧是否显示「视图切换」按钮（默认关闭）
+     */
+    public static final String SHOW_VIEW_SWITCH = "show_view_switch";
 
     /**
      * 播放页是否显示播放信息浮层(网速/播放进度/北京时间)

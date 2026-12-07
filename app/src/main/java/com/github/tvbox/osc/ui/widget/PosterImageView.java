@@ -25,6 +25,11 @@ import androidx.annotation.Nullable;
  */
 public class PosterImageView extends ImageView {
 
+    /** 瀑布流：按图片原始比例定高，不再由父布局按 2:3 / 16:9 裁切 */
+    private boolean waterfall = false;
+    /** 瀑布流下的「高 / 宽」比例；未知时按竖版 3:2 占位，图片加载完再由适配器校正 */
+    private float waterfallRatio = 1.5f;
+
     private boolean suppressLayoutRequest;
 
     public PosterImageView(Context context) {
@@ -69,6 +74,51 @@ public class PosterImageView extends ImageView {
         }
     }
 
+    /**
+     * 切换是否按原始比例显示。
+     *
+     * @param waterfall true 瀑布流：高度由图片比例决定，卡片不裁切
+     * @param ratio     高/宽 比例，0 表示未知（先按竖版占位）
+     */
+    public void applyWaterfall(boolean waterfall, float ratio) {
+        this.waterfall = waterfall;
+        if (ratio > 0.05f) this.waterfallRatio = ratio;
+
+        int targetHeight = waterfall
+                ? ViewGroup.LayoutParams.WRAP_CONTENT
+                : ViewGroup.LayoutParams.MATCH_PARENT;
+        ViewGroup.LayoutParams lp = getLayoutParams();
+        if (lp != null && lp.height != targetHeight) {
+            lp.height = targetHeight;
+            setLayoutParams(lp);
+        }
+        // 瀑布流不能裁切：FIT_CENTER 完整显示整张图；顺排仍铺满裁切
+        setScaleType(waterfall ? ScaleType.FIT_CENTER : ScaleType.CENTER_CROP);
+        requestLayout();
+    }
+
+    /** 图片加载完成后校正比例（瀑布流下高度会随之微调） */
+    public void setWaterfallRatio(float ratio) {
+        if (!waterfall || ratio <= 0.05f) return;
+        if (Math.abs(ratio - waterfallRatio) < 0.02f) return;
+        waterfallRatio = ratio;
+        requestLayout();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (waterfall) {
+            int width = MeasureSpec.getSize(widthMeasureSpec);
+            if (width > 0) {
+                // 宽度由列宽决定，高度按原始比例算：不裁切、不变形
+                int height = Math.max(1, Math.round(width * waterfallRatio));
+                setMeasuredDimension(width, height);
+                return;
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
     @Override
     public void requestLayout() {
         if (suppressLayoutRequest && sizeFixedByParent()) {
@@ -83,6 +133,8 @@ public class PosterImageView extends ImageView {
      * 宽高都不是 WRAP_CONTENT 时，说明尺寸由父布局或固定值决定，替换图片不会改变尺寸。
      */
     private boolean sizeFixedByParent() {
+        // 瀑布流的高度依赖图片本身，必须放行 requestLayout 让卡片跟着图片重新测量
+        if (waterfall) return false;
         ViewGroup.LayoutParams lp = getLayoutParams();
         return lp == null
                 || (lp.width != ViewGroup.LayoutParams.WRAP_CONTENT

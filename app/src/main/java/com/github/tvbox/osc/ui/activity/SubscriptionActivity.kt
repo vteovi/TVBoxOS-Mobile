@@ -3,15 +3,19 @@ package com.github.tvbox.osc.ui.activity
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.View
+import androidx.core.content.ContextCompat
 import com.blankj.utilcode.util.ClipboardUtils
 import com.blankj.utilcode.util.LogUtils
 import com.blankj.utilcode.util.ToastUtils
 import com.chad.library.adapter.base.BaseQuickAdapter
 import com.github.tvbox.osc.R
 import com.github.tvbox.osc.api.ApiConfig
+import com.github.tvbox.osc.api.SubscriptionChecker
 import com.github.tvbox.osc.base.BaseVbActivity
 import com.github.tvbox.osc.bean.Source
 import com.github.tvbox.osc.bean.Subscription
@@ -36,7 +40,8 @@ import com.orhanobut.hawk.Hawk
 import java.util.Locale
 import java.util.function.Consumer
 
-class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
+class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
+    SubscriptionChecker.Listener {
 
     companion object {
         private const val CLEANUP_SUBSCRIPTIONS_TAG = "cleanup_subscriptions"
@@ -50,6 +55,13 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
     private val mSources: MutableList<Source> = ArrayList()
     private var destinationAfterFinish: Int? = null
     private var pendingLocalChecked = false
+    private val checker = SubscriptionChecker.get()
+
+    /** 订阅加载进度：只做非阻塞提示，加载期间列表照常操作 */
+    private val loadHandler = Handler(Looper.getMainLooper())
+    private val hideLoadStatusTask = Runnable { clearLoadStatus() }
+    private var loadRound = 0
+    private var loadingUrl: String? = null
 
     override fun init() {
 
@@ -69,6 +81,19 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         }
         mBinding.ivCleanupSubscriptions.setOnClickListener {
             confirmSubscriptionCleanup()
+        }
+        mBinding.ivCheckSubscriptions.setOnClickListener {
+            confirmSubscriptionCheck()
+        }
+        mBinding.tvCheckStop.setOnClickListener {
+            if (checker.isRunning) stopSubscriptionCheck() else confirmRemoveUnavailable()
+        }
+        mBinding.llCheckStatus.setOnClickListener {
+            if (checker.isRunning) {
+                ToastUtils.showShort("正在检测，可点右侧「停止」中断")
+            } else if (checker.hasResult()) {
+                showCheckResultDialog()
+            }
         }
 
         mBinding.titleBar.rightView.setOnClickListener {//添加订阅
@@ -113,6 +138,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                 XPopup.Builder(this@SubscriptionActivity)
                     .asConfirm("删除订阅", "确定删除订阅吗？") {
                         mSubscriptions.removeAt(position)
+                        // 同步清掉它的检测记录，别让状态条上的数量对不上
+                        subscription.url?.let { checker.removeResults(listOf(it)) }
                         //删除/选择只刷新,不触发重新排序
                         mSubscriptionAdapter.notifyDataSetChanged()
                     }.show()
@@ -126,10 +153,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                     subscription.setChecked(true)
                     if (mSelectedUrl != subscription.url) {
                         mSelectedUrl = subscription.url
-                        // 选中就开始在后台下载这份订阅的配置与爬虫 jar。
+                        // 选中就开始在后台下载这份订阅的配置与爬虫 jar（带非阻塞进度提示）。
                         // 等用户从订阅页回到首页时，配置和 jar 已经在本地，
                         // 省掉「切了订阅还要等几秒」里最大的一块等待。
-                        ApiConfig.get().prefetchConfig(subscription.url)
+                        startSubscriptionPrefetch(subscription)
                     }
                 } else {
                     subscription.setChecked(false)
@@ -247,6 +274,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                         dismissLoadingDialog()
                         try {
                             val json = JsonParser.parseString(response.body()).asJsonObject
+                            // 仓名: 多仓/多线路常在外层带 name, 拿来给源名加前缀, 免得不同仓的同名源分不清
+                            val storeName = parseStoreName(json, name)
                             // 多线路?
                             val urls = json["urls"]
                             // 多仓?
@@ -265,7 +294,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                                         val name = obj["name"].asString.trim { it <= ' ' }
                                             .replace("<|>|《|》|-".toRegex(), "")
                                         val url = obj["url"].asString.trim { it <= ' ' }
-                                        addSub2List(name, url, false)
+                                        addSub2List(decorateSourceName(storeName, name), url, false)
                                     }
                                 }
                             } else if (storeHouse != null && storeHouse.isJsonArray) { // 多仓
@@ -286,14 +315,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                                         .asCustom(
                                             ChooseSourceDialog(
                                                 this@SubscriptionActivity,
-                                                mSources
-                                            ) { position: Int, _: String? ->
-                                                // 再根据多线路格式获取配置,如果仓内是正常多线路模式,name没用,直接使用线路的命名
-                                                addSubscription(
-                                                    mSources[position].sourceName,
-                                                    mSources[position].sourceUrl,
-                                                    checked
-                                                )
+                                                mSources,
+                                                storeName
+                                            ) { selected ->
+                                                // 多选导入: 仓内的源如果本身还是多线路, addSubscription 会再展开一层
+                                                importSources(selected, storeName, checked)
                                             })
                                         .show()
                                 }
@@ -328,6 +354,57 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
      * @param url
      * @param checkNewest
      */
+    /**
+     * 批量导入多仓里勾选的源。
+     * 订阅名加上仓名前缀, 否则不同仓都有"默认线路"时列表里会出现两个同名项。
+     */
+    private fun importSources(sources: List<Source>, storeName: String, checkNewest: Boolean) {
+        if (sources.isEmpty()) return
+        var added = 0
+        var skipped = 0
+        for (source in sources) {
+            val targetUrl = source.sourceUrl?.trim().orEmpty()
+            if (targetUrl.isEmpty() || hasDuplicateSubscription(targetUrl)) {
+                skipped++
+                continue
+            }
+            addSubscription(decorateSourceName(storeName, source.sourceName.orEmpty()), targetUrl, checkNewest)
+            added++
+        }
+        if (added == 0) {
+            ToastUtils.showLong("选中的源都已存在，没有新增")
+        } else if (skipped > 0) {
+            ToastUtils.showLong("已导入 $added 个源，跳过 $skipped 个重复项")
+        } else {
+            ToastUtils.showShort("已导入 $added 个源")
+        }
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+    }
+
+    /** 取仓库名: 优先用 JSON 外层 name, 其次用用户输入的订阅名 */
+    private fun parseStoreName(json: JsonObject, fallback: String): String {
+        val fromJson = try {
+            val node = json.get("name")
+            if (node != null && node.isJsonPrimitive && node.asJsonPrimitive.isString) node.asString.trim() else ""
+        } catch (th: Throwable) {
+            ""
+        }
+        if (fromJson.isNotEmpty() && !fromJson.startsWith("http", true)) return fromJson
+        val fb = fallback.trim()
+        // 用户手输的订阅名常见是地址或"订阅: 3"这类占位名, 不适合当前缀
+        if (fb.isEmpty() || fb.startsWith("http", true) || fb.startsWith("订阅")) return ""
+        return fb
+    }
+
+    /** 源名加仓名前缀; 仓名是地址/过长/已经包含在源名里时保持原样 */
+    private fun decorateSourceName(storeName: String, sourceName: String): String {
+        val prefix = storeName.trim()
+        if (prefix.isEmpty() || prefix.length > 14 || prefix.startsWith("http", true)) return sourceName
+        if (sourceName.isEmpty()) return prefix
+        if (sourceName.startsWith(prefix)) return sourceName
+        return "$prefix·$sourceName"
+    }
+
     private fun addSub2List(name: String, url: String, checkNewest: Boolean): Boolean {
         val normalizedUrl = url.trim()
         if (normalizedUrl.isEmpty() || hasDuplicateSubscription(normalizedUrl)) {
@@ -340,12 +417,353 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
                 }
             }
             mSelectedUrl = normalizedUrl
-            mSubscriptions.add(Subscription(name, normalizedUrl).setChecked(true))
-            ApiConfig.get().prefetchConfig(normalizedUrl)
+            val added = Subscription(name, normalizedUrl).setChecked(true)
+            mSubscriptions.add(added)
+            startSubscriptionPrefetch(added)
         } else {
             mSubscriptions.add(Subscription(name, normalizedUrl).setChecked(false))
         }
         return true
+    }
+
+    /**
+     * 切到某个订阅后开始预取它的配置与爬虫，并给一条非阻塞的进度提示。
+     *
+     * 不用弹窗：进度只占标题栏下面一条，加载期间列表照常能滚动、能点别的订阅，
+     * 也能继续检测订阅。再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。
+     */
+    private fun startSubscriptionPrefetch(subscription: Subscription) {
+        val url = subscription.url ?: return
+        val round = ++loadRound
+        if (!isRemoteSubscription(url)) {
+            // 本地/内置订阅没有下载成本，不需要进度提示
+            loadingUrl = null
+            mSubscriptionAdapter.setLoadingUrl(null)
+            clearLoadStatus()
+            return
+        }
+        loadingUrl = url
+        mSubscriptionAdapter.setLoadingUrl(url)
+        mSubscriptionAdapter.notifyDataSetChanged()
+        showLoadStatus("正在加载「${displayName(subscription)}」…", true)
+        ApiConfig.get().prefetchConfig(url, object : ApiConfig.PrefetchCallback {
+            override fun onPrefetchProgress(stage: String) {
+                if (round != loadRound) return
+                showLoadStatus("「${displayName(subscription)}」$stage", true)
+            }
+
+            override fun onPrefetchDone(success: Boolean, message: String) {
+                if (round != loadRound) return
+                loadingUrl = null
+                mSubscriptionAdapter.setLoadingUrl(null)
+                mSubscriptionAdapter.notifyDataSetChanged()
+                if (success) {
+                    val detail = if (TextUtils.isEmpty(message)) "" else "（$message）"
+                    showLoadStatus("「${displayName(subscription)}」已加载完成$detail", false)
+                } else {
+                    showLoadStatus("「${displayName(subscription)}」加载失败：$message", false, true)
+                }
+            }
+        })
+    }
+
+    /** 刷新标题栏下方的加载状态条（running=true 显示滚动进度条，false 显示结果后自动收起） */
+    private fun showLoadStatus(text: String, running: Boolean, error: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        loadHandler.removeCallbacks(hideLoadStatusTask)
+        mBinding.llLoadStatus.visibility = View.VISIBLE
+        mBinding.pbLoad.visibility = if (running) View.VISIBLE else View.GONE
+        mBinding.tvLoadStatus.text = text
+        val colorRes = when {
+            error -> R.color.red
+            running -> R.color.text_sub_foreground
+            else -> R.color.check_ok
+        }
+        mBinding.tvLoadStatus.setTextColor(ContextCompat.getColor(this, colorRes))
+        if (!running) {
+            // 结束那一句只停留几秒，别一直占位置；失败提示多留一会儿便于看清原因
+            loadHandler.postDelayed(hideLoadStatusTask, if (error) 6000 else 2500)
+        }
+    }
+
+    private fun clearLoadStatus() {
+        loadHandler.removeCallbacks(hideLoadStatusTask)
+        if (isFinishing || isDestroyed) return
+        mBinding.llLoadStatus.visibility = View.GONE
+        mBinding.pbLoad.visibility = View.GONE
+    }
+
+    /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
+    private fun confirmSubscriptionCheck() {
+        if (checker.isRunning) {
+            ToastUtils.showLong("检测正在进行中，可点状态条右侧的「停止」结束")
+            return
+        }
+        val checkable = mSubscriptions.filter { isCheckable(it.url) }
+        if (checkable.isEmpty()) {
+            ToastUtils.showLong("没有可检测的订阅")
+            return
+        }
+        XPopup.Builder(this)
+            .asConfirm(
+                "检测订阅",
+                "将按 TVBox 加载订阅的方式逐个校验 ${checkable.size} 个订阅（含解密与配置解析），检查能否真正加载。\n检测在后台进行，切到其他页面也会继续；需要中断时点状态条右侧的「停止」。"
+            ) {
+                startSubscriptionCheck(checkable)
+            }
+            .show()
+    }
+
+    private fun startSubscriptionCheck(list: List<Subscription>) {
+        if (!checker.start(list)) {
+            ToastUtils.showLong("检测未能启动，请稍后重试")
+            return
+        }
+        refreshCheckStatus()
+    }
+
+    private fun stopSubscriptionCheck() {
+        if (!checker.isRunning) return
+        checker.stop()
+        ToastUtils.showLong("已停止检测")
+    }
+
+    /**
+     * 顶部检测状态条 + 每行的检测状态。
+     * 检测过程中实时显示「检测中 3/12 · 订阅名」，结束后变成本轮汇总，点一下能看详情。
+     */
+    private fun refreshCheckStatus() {
+        if (isFinishing || isDestroyed) return
+        if (!checker.isRunning && !checker.hasResult()) {
+            mBinding.llCheckStatus.visibility = View.GONE
+            return
+        }
+        mBinding.llCheckStatus.visibility = View.VISIBLE
+        val total = checker.total
+        val done = checker.doneCount
+        if (checker.isRunning) {
+            mBinding.tvCheckStop.text = "停止"
+            mBinding.tvCheckStop.visibility = View.VISIBLE
+            mBinding.pbCheck.max = if (total > 0) total else 1
+            mBinding.pbCheck.progress = done
+            val current = checker.currentName
+            mBinding.tvCheckStatus.text = if (total > 0) {
+                "检测中 $done/$total" + if (current.isNotEmpty()) " · $current" else ""
+            } else {
+                "检测中…"
+            }
+        } else {
+            // 结束后按钮复用为「清除不可用」：有失败项才出现
+            if (checker.failCount > 0) {
+                mBinding.tvCheckStop.text = "清除不可用"
+                mBinding.tvCheckStop.visibility = View.VISIBLE
+            } else {
+                mBinding.tvCheckStop.visibility = View.GONE
+            }
+            mBinding.pbCheck.max = if (total > 0) total else 1
+            mBinding.pbCheck.progress = done
+            val seconds = (checker.costMs / 1000).coerceAtLeast(0)
+            val timeText = if (checker.savedAt > 0) formatCheckTime(checker.savedAt) else ""
+            mBinding.tvCheckStatus.text = buildString {
+                when {
+                    checker.isStopped -> append("检测已停止：")
+                    timeText.isNotEmpty() -> append("上次检测 ").append(timeText).append("：")
+                    else -> append("上次检测：")
+                }
+                append("可用 ").append(checker.okCount)
+                append(" · 不可用 ").append(checker.failCount)
+                if (seconds > 0) append("（${seconds}s）")
+                append(" · 点此查看详情")
+            }
+        }
+        // 行内的等待/检测中/可用/不可用状态
+        mSubscriptionAdapter.notifyDataSetChanged()
+    }
+
+    override fun onCheckChanged() {
+        refreshCheckStatus()
+    }
+
+    override fun onCheckFinished() {
+        if (isFinishing || isDestroyed) return
+        // 用户手动停止的不弹结果，状态条上已经写明「已停止」
+        if (checker.isStopped) return
+        checker.consumeResult()
+        reorderByCheckResult()
+        showCheckResultDialog()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 上次的检测结果从本地恢复，进页面就能看到每行的可用状态
+        checker.restore()
+        // 已经删掉的订阅不该继续占着统计数字
+        checker.retainResults(mSubscriptions.mapNotNull { it.url })
+        checker.addListener(this)
+        refreshCheckStatus()
+        // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
+        if (!checker.isRunning && checker.isResultPending) {
+            checker.consumeResult()
+            reorderByCheckResult()
+            showCheckResultDialog()
+        }
+    }
+
+    /** 内置本地配置依赖本地服务/文件，检测不出真实可用性，跳过 */
+    private fun isCheckable(url: String?): Boolean {
+        val value = url?.trim().orEmpty()
+        if (value.isEmpty()) return false
+        return !value.startsWith("clan://localhost/")
+    }
+
+    private fun displayName(subscription: Subscription): String {
+        val name = subscription.name?.trim().orEmpty()
+        if (name.isNotEmpty()) return name
+        return try {
+            Uri.parse(subscription.url).host ?: subscription.url.orEmpty()
+        } catch (th: Throwable) {
+            subscription.url.orEmpty()
+        }
+    }
+
+    /**
+     * 检测完把可用订阅排到前面，异常项沉到末尾；未检测的排在两者之间。
+     * 组内保持原有顺序（稳定排序），置顶与当前选中的优先级仍由 SubscriptionAdapter 保证。
+     */
+    private fun reorderByCheckResult() {
+        val items = checker.snapshot()
+        if (items.isEmpty()) return
+        val status = HashMap<String, Int>()
+        for (item in items) {
+            status[subscriptionKey(item.url)] = when (item.state) {
+                SubscriptionChecker.STATE_OK -> 0
+                SubscriptionChecker.STATE_FAIL -> 2
+                else -> 1
+            }
+        }
+        val reordered = mSubscriptions.sortedBy { status[subscriptionKey(it.url)] ?: 1 }
+        mSubscriptions.clear()
+        mSubscriptions.addAll(reordered)
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+        Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
+    }
+
+    private fun formatCheckTime(timestamp: Long): String {
+        return try {
+            java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                .format(java.util.Date(timestamp))
+        } catch (th: Throwable) {
+            ""
+        }
+    }
+
+    /** 「清除不可用」：删掉检测失败且没在使用的订阅 */
+    private fun confirmRemoveUnavailable() {
+        if (checker.isRunning) {
+            ToastUtils.showLong("检测进行中，请先等待或停止")
+            return
+        }
+        val failedUrls = HashSet<String>()
+        for (item in checker.snapshot()) {
+            if (item.state == SubscriptionChecker.STATE_FAIL) failedUrls.add(item.url)
+        }
+        if (failedUrls.isEmpty()) {
+            ToastUtils.showShort("没有检测到不可用的订阅")
+            return
+        }
+        val targets = mSubscriptions.filter { sub ->
+            val url = sub.url
+            url != null && failedUrls.contains(url) && !sub.isChecked && url != mSelectedUrl && !sub.isBuiltIn
+        }
+        if (targets.isEmpty()) {
+            ToastUtils.showLong("不可用的订阅都是当前使用或内置的，未删除")
+            return
+        }
+        val protectedCount = failedUrls.size - targets.size
+        val message = buildString {
+            append("将删除 ").append(targets.size).append(" 个检测为不可用的订阅：")
+            for (sub in targets.take(8)) {
+                append("\n· ").append(sub.name)
+            }
+            if (targets.size > 8) append("\n…")
+            if (protectedCount > 0) {
+                append("\n\n已跳过 ").append(protectedCount).append(" 个当前使用或内置的订阅")
+            }
+            append("\n\n删除后不可撤销。")
+        }
+        XPopup.Builder(this)
+            .asConfirm("清除不可用订阅", message) {
+                removeUnavailableSubscriptions(targets)
+            }
+            .setConfirmText("删除")
+            .show()
+    }
+
+    private fun removeUnavailableSubscriptions(targets: List<Subscription>) {
+        if (targets.isEmpty()) return
+        val urls = ArrayList<String>()
+        for (sub in targets) {
+            val url = sub.url
+            if (url != null) urls.add(url)
+        }
+        mSubscriptions.removeAll { sub -> sub.url != null && urls.contains(sub.url) }
+        // 同步清掉检测记录与持久化数据，否则下次打开又把已删的源显示回来
+        checker.removeResults(urls)
+        checker.consumeResult()
+        mSubscriptionAdapter.setNewData(mSubscriptions)
+        Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
+        refreshCheckStatus()
+        ToastUtils.showLong("已删除 ${targets.size} 个不可用订阅")
+    }
+
+    private fun showCheckResultDialog() {
+        if (isFinishing || isDestroyed) return
+        val items = checker.snapshot()
+        if (items.isEmpty()) {
+            ToastUtils.showLong("还没有检测结果")
+            return
+        }
+        val total = items.size
+        val okCount = checker.okCount
+        val badList = items.filter { it.state == SubscriptionChecker.STATE_FAIL }
+        val uncheckedCount = mSubscriptions.size - total
+        val seconds = (checker.costMs / 1000).coerceAtLeast(0)
+        val timeText = if (checker.savedAt > 0) formatCheckTime(checker.savedAt) else ""
+        val text = buildString {
+            append("检测 $total 个订阅")
+            if (timeText.isNotEmpty()) append("（").append(timeText).append("）")
+            if (uncheckedCount > 0) append("，另有 $uncheckedCount 个内置配置未检测")
+            append("\n可用 $okCount 个，异常 ${badList.size} 个")
+            if (seconds > 0) append("（耗时 ${seconds}s）")
+            if (badList.isEmpty()) {
+                append("\n\n全部订阅可用。")
+            } else {
+                append("\n\n异常订阅：")
+                for (item in badList) {
+                    append("\n× ").append(item.name).append("\n     ").append(item.detail)
+                }
+            }
+            if (badList.isNotEmpty()) {
+                append("\n\n可用订阅已排到列表前面，异常项沉到末尾。")
+            }
+            append("\n（长按文字可选中复制）")
+        }
+        val builder = android.app.AlertDialog.Builder(this)
+            .setTitle("订阅检测结果")
+            .setMessage(text)
+            .setPositiveButton("复制结果") { _: android.content.DialogInterface, _: Int ->
+                ClipboardUtils.copyText(text)
+                ToastUtils.showShort("已复制检测结果")
+            }
+            .setNegativeButton("关闭", null)
+        if (badList.isNotEmpty()) {
+            builder.setNeutralButton("清除不可用") { _: android.content.DialogInterface, _: Int ->
+                confirmRemoveUnavailable()
+            }
+        }
+        val dialog = builder.create()
+        dialog.show()
+        dialog.findViewById<android.widget.TextView>(android.R.id.message)?.setTextIsSelectable(true)
     }
 
     private fun confirmSubscriptionCleanup() {
@@ -529,8 +947,13 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
 
     override fun onPause() {
         super.onPause()
-        // 更新缓存
-        Hawk.put(HawkConfig.API_URL, mSelectedUrl)
+        // 只取消界面刷新，不断检测：检测本身在应用级单例里跑，切页面/回桌面都继续
+        checker.removeListener(this)
+        // 更新缓存。注意 mSelectedUrl 为空时绝对不能写：那会把首页正在用的数据源地址清掉，
+        // 下次冷启动 loadConfig 直接以"地址为空"收场，首页一片空白。
+        if (!TextUtils.isEmpty(mSelectedUrl)) {
+            Hawk.put(HawkConfig.API_URL, mSelectedUrl)
+        }
         Hawk.put<List<Subscription>?>(HawkConfig.SUBSCRIPTIONS, mSubscriptions)
     }
 
@@ -562,5 +985,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>() {
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
+        loadHandler.removeCallbacksAndMessages(null)
+        // 检测请求不打 tag、也不在这里取消：离开页面后它还要继续跑完
     }
 }

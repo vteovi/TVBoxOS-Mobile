@@ -18,7 +18,6 @@ import com.github.tvbox.osc.databinding.ActivitySettingBinding
 import com.github.tvbox.osc.ui.adapter.SelectDialogAdapter
 import com.github.tvbox.osc.ui.adapter.SelectDialogAdapter.SelectDialogInterface
 import com.github.tvbox.osc.ui.dialog.BackupDialog
-import com.github.tvbox.osc.ui.dialog.DeviceSyncDialog
 import com.github.tvbox.osc.ui.dialog.LiveApiDialog
 import com.github.tvbox.osc.ui.dialog.ResetAppDialog
 import com.github.tvbox.osc.ui.dialog.SelectDialog
@@ -30,6 +29,7 @@ import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.HistoryHelper
 import com.github.tvbox.osc.util.OkGoHelper
 import com.github.tvbox.osc.util.PlayerHelper
+import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.LocalImport
 import com.github.tvbox.osc.util.Utils
 import android.app.Activity
@@ -140,7 +140,8 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
     private var dnsOpt = Hawk.get(HawkConfig.DOH_URL, 0)
     private var currentLiveApi = Hawk.get(HawkConfig.LIVE_URL, "")
     private var posterSize = Hawk.get(HawkConfig.POSTER_SIZE, 1)
-    private var landscapeCard = Hawk.get(HawkConfig.LANDSCAPE_CARD, false)
+    private var posterStyle = PosterStyleHelper.getStyle()
+    private var showViewSwitch = Hawk.get(HawkConfig.SHOW_VIEW_SWITCH, false)
     override fun init() {
 
         mBinding.titleBar.leftView.setOnClickListener { onBackPressed() }
@@ -165,16 +166,45 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             Hawk.put(HawkConfig.PRIVATE_BROWSING, newConfig)
         }
 
-        mBinding.switchLandscapeCard.setChecked(Hawk.get(HawkConfig.LANDSCAPE_CARD, false))
-        mBinding.llLandscapeCard.setOnClickListener { view: View? ->
-            val newConfig = !Hawk.get(HawkConfig.LANDSCAPE_CARD, false)
-            mBinding.switchLandscapeCard.setChecked(newConfig)
-            Hawk.put(HawkConfig.LANDSCAPE_CARD, newConfig)
-            // 卡片比例在 measure 阶段读缓存，切换后立即刷新，避免仍按旧比例显示
-            com.github.tvbox.osc.ui.widget.PosterCardLayout.invalidateRatioCache()
-            com.github.tvbox.osc.ui.widget.RatioShadowLayout.invalidateRatioCache()
-            // 16:9 / 2:3 变了，海报解码尺寸同步重算
-            com.github.tvbox.osc.ui.adapter.GridAdapter.resetDecodeSize()
+        // 海报样式：竖向 / 横向 / 瀑布流（原来的「横版海报」开关）
+        mBinding.tvPosterStyle.text = PosterStyleHelper.name(posterStyle)
+        mBinding.llPosterStyle.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            val types = ArrayList<Int>()
+            types.add(PosterStyleHelper.STYLE_PORTRAIT)
+            types.add(PosterStyleHelper.STYLE_LANDSCAPE)
+            types.add(PosterStyleHelper.STYLE_WATERFALL)
+            val dialog = SelectDialog<Int>(this@SettingActivity)
+            dialog.setTip("海报样式")
+            dialog.setAdapter(object : SelectDialogInterface<Int?> {
+                override fun click(value: Int?, pos: Int) {
+                    val style = value ?: PosterStyleHelper.STYLE_PORTRAIT
+                    // setStyle 内部会失效缓存、重算海报解码尺寸
+                    PosterStyleHelper.setStyle(style)
+                    mBinding.tvPosterStyle.text = PosterStyleHelper.name(style)
+                }
+
+                override fun getDisplay(value: Int?): String {
+                    return PosterStyleHelper.name(value ?: PosterStyleHelper.STYLE_PORTRAIT)
+                }
+            }, object : DiffUtil.ItemCallback<Int>() {
+                override fun areItemsTheSame(oldItem: Int, newItem: Int): Boolean {
+                    return oldItem == newItem
+                }
+
+                override fun areContentsTheSame(oldItem: Int, newItem: Int): Boolean {
+                    return oldItem == newItem
+                }
+            }, types, PosterStyleHelper.getStyle())
+            dialog.show()
+        }
+
+        // 首页搜索框右侧的视图切换按钮
+        mBinding.switchViewSwitch.setChecked(showViewSwitch)
+        mBinding.llViewSwitch.setOnClickListener { view: View? ->
+            val newConfig = !Hawk.get(HawkConfig.SHOW_VIEW_SWITCH, false)
+            mBinding.switchViewSwitch.setChecked(newConfig)
+            Hawk.put(HawkConfig.SHOW_VIEW_SWITCH, newConfig)
         }
 
         mBinding.llLiveApi.setOnClickListener {
@@ -251,7 +281,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
 
         mBinding.llDeviceSync.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
-            DeviceSyncDialog(this@SettingActivity).show()
+            jumpActivity(DeviceSyncActivity::class.java)
         }
 
         mBinding.llDns.setOnClickListener { v: View? ->
@@ -578,8 +608,8 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
                 0
             ) || currentLiveApi != Hawk.get(HawkConfig.LIVE_URL, "")
             || posterSize != Hawk.get(HawkConfig.POSTER_SIZE, 1)
-            || landscapeCard != Hawk.get(HawkConfig.LANDSCAPE_CARD, false)
-        ) { // 首页类型/dns/doh/直播源/海报尺寸/横版卡片有更改,需重载页面
+            || posterStyle != PosterStyleHelper.getStyle()
+        ) { // 首页类型/dns/doh/直播源/海报尺寸/海报样式有更改,需重载页面
             //AppManager.getInstance().finishAllActivity()
             if (currentLiveApi == Hawk.get(HawkConfig.LIVE_URL, "")) { //未更改直播源,不需重载api等
                 val bundle = Bundle()
