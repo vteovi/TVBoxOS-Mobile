@@ -178,7 +178,17 @@ public class PySpider extends Spider {
             for (String f : vipFlags) flags.put(f);
         }
         JSONArray args = new JSONArray().put(flag).put(id).put(flags);
-        return call("playerContent", args, OPERATION_TIMEOUT_MS);
+        String result = call("playerContent", args, OPERATION_TIMEOUT_MS);
+        // 顺手把运行时诊断带回去：脚本返回站点根地址 / 空地址时，只有这份记录能说清
+        // 是哪个请求超时了、还是脚本自己抛了异常被 except 吞掉
+        try {
+            JSONObject obj = new JSONObject(result);
+            String diag = call("__diag__", new JSONArray(), 5_000L);
+            if (diag != null && diag.length() > 2) obj.put("_diag", diag);
+            return obj.toString();
+        } catch (Throwable th) {
+            return result;
+        }
     }
 
     @Override

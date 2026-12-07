@@ -1187,6 +1187,8 @@ public class PlayFragment extends BaseLazyFragment {
 
     /** 爬虫最近一次 playerContent 的原始返回（脱敏后），用于说清「为什么落到网页嗅探」 */
     private String lastSpiderRaw = "";
+    /** Python 爬虫运行时的诊断：最近发出的请求 + 脚本打印的内容 */
+    private String lastSpiderDiag = "";
 
     /**
      * 把「源是什么、爬虫返回了什么」拼在失败详情最前面。
@@ -1202,6 +1204,9 @@ public class PlayFragment extends BaseLazyFragment {
         StringBuilder sb = new StringBuilder();
         if (!TextUtils.isEmpty(lastSpiderRaw) && (detail == null || !detail.contains("爬虫返回："))) {
             sb.append(sourceKindText()).append("\n爬虫返回：").append(lastSpiderRaw).append("\n\n");
+        }
+        if (!TextUtils.isEmpty(lastSpiderDiag)) {
+            sb.append(lastSpiderDiag).append("\n\n");
         }
         sb.append(detail == null ? "" : detail);
         // 完整地址单独一行：解析失败时还没有播放地址，这时给的是爬虫交过来的页面地址
@@ -1231,6 +1236,48 @@ public class PlayFragment extends BaseLazyFragment {
             return "来源：" + kind + " · " + (sb.getName() == null ? "" : sb.getName());
         } catch (Throwable th) {
             return "来源：未知";
+        }
+    }
+
+    /**
+     * 把 Python 运行时的诊断压成几行：最近几次请求（方法/状态码/耗时/异常）+ 脚本打印的最近几行。
+     *
+     * <p>爬虫返回站点根地址、空地址时，真正的原因基本都在这里：可能是某个请求超时/被拦，
+     * 也可能是脚本缺模块（ImportError）抛了异常又被自己的 except 吞掉，只能从输出里看出来。</p>
+     */
+    private String formatPyDiag(String json) {
+        if (TextUtils.isEmpty(json) || json.length() < 3) return "";
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(json);
+            StringBuilder sb = new StringBuilder();
+            org.json.JSONArray req = obj.optJSONArray("req");
+            if (req != null && req.length() > 0) {
+                int from = Math.max(0, req.length() - 8);
+                sb.append("爬虫请求（最近 ").append(req.length() - from).append(" 条）：");
+                for (int i = from; i < req.length(); i++) {
+                    org.json.JSONObject one = req.optJSONObject(i);
+                    if (one == null) continue;
+                    String u = one.optString("u", "");
+                    if (u.length() > 110) u = u.substring(0, 110) + "…";
+                    int code = one.optInt("s", 0);
+                    sb.append("\n  ").append(one.optString("m", "GET")).append(" ")
+                            .append(code > 0 ? String.valueOf(code) : "-")
+                            .append(" ").append(one.optInt("t", 0)).append("ms ").append(u);
+                    String err = one.optString("e", "");
+                    if (!TextUtils.isEmpty(err)) sb.append(" → ").append(err);
+                }
+            }
+            org.json.JSONArray out = obj.optJSONArray("out");
+            if (out != null && out.length() > 0) {
+                int from = Math.max(0, out.length() - 6);
+                sb.append("\n爬虫输出：");
+                for (int i = from; i < out.length(); i++) {
+                    sb.append("\n  ").append(out.optString(i, ""));
+                }
+            }
+            return sb.toString();
+        } catch (Throwable th) {
+            return "";
         }
     }
 
@@ -1837,6 +1884,7 @@ public class PlayFragment extends BaseLazyFragment {
                 try {
                     progressKey = info.optString("proKey", null);
                     lastSpiderRaw = briefSpiderResult(info);
+                    lastSpiderDiag = formatPyDiag(info.optString("_diag", ""));
                     // parse 缺省值的差异：老 TVBox 缺省按 1（一律走解析），Fongmi 缺省按 0（直接播爬虫给的地址）。
                     // 按 1 会让「爬虫已经给出可播地址」的源白走一遍解析、最后开网页；
                     // 按 0 又会让「爬虫给的是网页」的源白试一遍播放器。折中：缺省时看地址，

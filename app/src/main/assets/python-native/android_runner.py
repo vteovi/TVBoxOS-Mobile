@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
@@ -14,6 +15,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 import types
 from urllib.parse import urlencode
 
@@ -23,6 +25,85 @@ _DEFAULT_SOCKET_TIMEOUT = 12.0
 _DEFAULT_REQ_TIMEOUT = (8.0, 12.0)
 _THREAD_LOCAL_SESSIONS = threading.local()
 _NET_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics: 脚本发出的请求 + print/traceback，失败时给宿主定位用
+# ---------------------------------------------------------------------------
+_REQ_LOG = collections.deque(maxlen=80)
+_OUT_LOG = collections.deque(maxlen=80)
+_DIAG_LOCK = threading.Lock()
+
+
+def _note_req(method, url, status=None, err=None, cost_ms=None):
+    try:
+        with _DIAG_LOCK:
+            _REQ_LOG.append({
+                "m": str(method).upper()[:8],
+                "u": str(url)[:300],
+                "s": status,
+                "e": (str(err)[:160] if err else ""),
+                "t": cost_ms,
+            })
+    except Exception:
+        pass
+
+
+def _note_out(text):
+    try:
+        line = str(text).strip()
+        if line:
+            with _DIAG_LOCK:
+                _OUT_LOG.append(line[:400])
+    except Exception:
+        pass
+
+
+class _TeeStream:
+    """把脚本的 print / traceback 同时留在内存里：Android 上没人看 stdout。"""
+
+    def __init__(self, original):
+        self._original = original
+
+    def write(self, data):
+        try:
+            if data:
+                _note_out(data)
+        except Exception:
+            pass
+        try:
+            return self._original.write(data) if self._original is not None else len(data)
+        except Exception:
+            return 0
+
+    def flush(self):
+        try:
+            if self._original is not None:
+                self._original.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+
+def _install_output_capture():
+    if isinstance(sys.stdout, _TeeStream):
+        return
+    try:
+        sys.stdout = _TeeStream(sys.stdout)
+        sys.stderr = _TeeStream(sys.stderr)
+    except Exception:
+        pass
+
+
+def _diagnostics_json():
+    try:
+        with _DIAG_LOCK:
+            payload = {"req": list(_REQ_LOG), "out": list(_OUT_LOG)}
+        return json.dumps(payload, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
 def _harden_requests_library():
@@ -52,7 +133,18 @@ def _harden_requests_library():
             def _patched_session_request(self, method, url, *args, **kwargs):
                 if len(args) <= 6 and kwargs.get("timeout") is None:
                     kwargs["timeout"] = _DEFAULT_REQ_TIMEOUT
-                return orig_request(self, method, url, *args, **kwargs)
+                started = time.time()
+                try:
+                    resp = orig_request(self, method, url, *args, **kwargs)
+                except Exception as exc:
+                    _note_req(method, url, None, exc, int((time.time() - started) * 1000))
+                    raise
+                try:
+                    _note_req(method, url, getattr(resp, "status_code", None), None,
+                              int((time.time() - started) * 1000))
+                except Exception:
+                    pass
+                return resp
 
             _patched_session_request._mm_patched = True
             requests.Session.request = _patched_session_request
@@ -721,6 +813,7 @@ def _ensure_shims():
         _install_lxml_and_bs4_shims()
         _install_spider_base_shims()
         _harden_requests_library()
+        _install_output_capture()
         _SHIMS_READY = True
 
 
@@ -825,6 +918,9 @@ def call_spider(
     args_json: str,
 ) -> str:
     try:
+        # 诊断不需要加载实例：实例加载失败时恰恰最需要看它
+        if method_name == "__diag__":
+            return json.dumps({"ok": True, "data": _diagnostics_json()}, ensure_ascii=False)
         entry = _get_or_create(site_key, script_path, ext_json, proxy_base)
         args = json.loads(args_json) if args_json else []
         if not isinstance(args, list):
