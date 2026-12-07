@@ -15,6 +15,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import traceback
 import time
 import types
 from urllib.parse import urlencode
@@ -32,6 +33,8 @@ _NET_LOCK = threading.Lock()
 # ---------------------------------------------------------------------------
 _REQ_LOG = collections.deque(maxlen=80)
 _OUT_LOG = collections.deque(maxlen=80)
+# 脚本自己 try/except 吞掉的异常：这才是「爬虫返回站点根地址」最常见的原因
+_EXC_LOG = collections.deque(maxlen=40)
 _DIAG_LOCK = threading.Lock()
 
 
@@ -45,6 +48,18 @@ def _note_req(method, url, status=None, err=None, cost_ms=None):
                 "e": (str(err)[:160] if err else ""),
                 "t": cost_ms,
             })
+    except Exception:
+        pass
+
+
+def _note_exc(msg, where=""):
+    try:
+        with _DIAG_LOCK:
+            line = str(msg)[:240]
+            if where:
+                line = line + " @ " + str(where)[:160]
+            if not _EXC_LOG or _EXC_LOG[-1] != line:
+                _EXC_LOG.append(line)
     except Exception:
         pass
 
@@ -100,10 +115,42 @@ def _install_output_capture():
 def _diagnostics_json():
     try:
         with _DIAG_LOCK:
-            payload = {"req": list(_REQ_LOG), "out": list(_OUT_LOG)}
+            payload = {"req": list(_REQ_LOG), "out": list(_OUT_LOG), "exc": list(_EXC_LOG)}
         return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+def _install_urllib_capture():
+    """urllib.request.urlopen 也记一笔：很多脚本用 urllib 而不是 requests。"""
+    try:
+        import urllib.request as _urllib_request
+    except Exception:
+        return
+    if getattr(_urllib_request, "_tvbox_captured", False):
+        return
+    try:
+        original = _urllib_request.urlopen
+
+        def patched(url, *args, **kwargs):
+            target = getattr(url, "full_url", None) or str(url)
+            started = time.time()
+            try:
+                resp = original(url, *args, **kwargs)
+            except Exception as exc:
+                _note_req("URLLIB", target, None, exc, int((time.time() - started) * 1000))
+                raise
+            try:
+                _note_req("URLLIB", target, getattr(resp, "status", None), None,
+                          int((time.time() - started) * 1000))
+            except Exception:
+                pass
+            return resp
+
+        _urllib_request.urlopen = patched
+        _urllib_request._tvbox_captured = True
+    except Exception:
+        pass
 
 
 def _harden_requests_library():
@@ -813,8 +860,51 @@ def _ensure_shims():
         _install_lxml_and_bs4_shims()
         _install_spider_base_shims()
         _harden_requests_library()
+        _install_urllib_capture()
         _install_output_capture()
         _SHIMS_READY = True
+
+
+def _make_exc_tracer(script_path):
+    """只跟踪脚本自己的帧，把「被 except 吞掉」的异常也记下来。
+
+    <p>脚本里常见写法是 {@code try: ... except Exception: return self.host}，
+    异常既不打印也不外抛，宿主侧只能看到「返回了站点根地址」。这个跟踪器在
+    异常经过脚本帧时（无论后面是否被 catch）记一行「类型: 消息 @ 文件:行 源码」，
+    从而能分清是缺模块、属性不对、还是某个请求报错。</p>
+    """
+    try:
+        target = os.path.abspath(script_path) if script_path else ""
+    except Exception:
+        target = ""
+
+    def tracer(frame, event, arg):
+        if event == "call":
+            try:
+                frame_file = os.path.abspath(frame.f_code.co_filename)
+            except Exception:
+                frame_file = ""
+            return tracer if (target and frame_file == target) else None
+        if event == "exception":
+            try:
+                exc_type, exc_value, exc_tb = arg
+                where = ""
+                try:
+                    frames = traceback.extract_tb(exc_tb)
+                    if frames:
+                        last = frames[-1]
+                        where = "%s:%s" % (os.path.basename(last.filename), last.lineno)
+                        if last.line:
+                            where += " " + last.line.strip()[:70]
+                except Exception:
+                    pass
+                _note_exc("%s: %s" % (getattr(exc_type, "__name__", str(exc_type)), exc_value),
+                          where)
+            except Exception:
+                pass
+        return tracer
+
+    return tracer
 
 
 class _SpiderEntry:
@@ -942,7 +1032,19 @@ def call_spider(
                     args = args[:len(sig.parameters)]
             except Exception:
                 pass
-            res = fn(*args)
+            previous_tracer = None
+            try:
+                previous_tracer = sys.gettrace()
+                sys.settrace(_make_exc_tracer(script_path))
+            except Exception:
+                previous_tracer = None
+            try:
+                res = fn(*args)
+            finally:
+                try:
+                    sys.settrace(previous_tracer)
+                except Exception:
+                    pass
             return json.dumps({"ok": True, "data": _encode_result(res)}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)

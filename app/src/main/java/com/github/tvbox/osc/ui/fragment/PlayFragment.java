@@ -1250,6 +1250,16 @@ public class PlayFragment extends BaseLazyFragment {
         try {
             org.json.JSONObject obj = new org.json.JSONObject(json);
             StringBuilder sb = new StringBuilder();
+            // 最先写「被脚本 catch 掉的异常」：脚本返回站点根地址基本都源于它
+            org.json.JSONArray exc = obj.optJSONArray("exc");
+            if (exc != null && exc.length() > 0) {
+                int from = Math.max(0, exc.length() - 6);
+                sb.append("爬虫内部异常（被脚本 catch 掉了）：");
+                for (int i = from; i < exc.length(); i++) {
+                    sb.append("\n  ").append(exc.optString(i, ""));
+                }
+                sb.append("\n");
+            }
             org.json.JSONArray req = obj.optJSONArray("req");
             if (req != null && req.length() > 0) {
                 int from = Math.max(0, req.length() - 8);
