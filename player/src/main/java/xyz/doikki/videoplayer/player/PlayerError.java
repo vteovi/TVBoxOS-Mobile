@@ -11,18 +11,53 @@ package xyz.doikki.videoplayer.player;
  */
 public class PlayerError {
 
+    /** 不是 Exo 报的错：没有 PlaybackException 错误码 */
+    public static final int NO_CODE = Integer.MIN_VALUE;
+
     private static volatile String lastMessage = "";
+    /** 最近一次 Exo 的 PlaybackException.errorCode；其它播放器报错时是 {@link #NO_CODE} */
+    private static volatile int lastCode = NO_CODE;
 
     public static void set(String message) {
+        set(message, NO_CODE);
+    }
+
+    public static void set(String message, int code) {
         lastMessage = message == null ? "" : message;
+        lastCode = code;
     }
 
     public static String get() {
         return lastMessage;
     }
 
+    /** 只对 Exo 有意义：容器/解码类错误靠它决定要不要换 IJK 再试一次 */
+    public static int getCode() {
+        return lastCode;
+    }
+
     public static void clear() {
         lastMessage = "";
+        lastCode = NO_CODE;
+    }
+
+    /**
+     * 取异常链最里层的原因。
+     *
+     * <p>Exo 的 PlaybackException 外层 message 只有一句 "Source error"，
+     * 真正有用的信息（"None of the available extractors could read the stream"、
+     * "Response code: 403" 之类）都在 cause 链的末端，界面不取出来就等于没报错。</p>
+     */
+    public static String deepestCause(Throwable error) {
+        if (error == null) return "";
+        Throwable t = error;
+        for (int i = 0; i < 8 && t.getCause() != null && t.getCause() != t; i++) {
+            t = t.getCause();
+        }
+        String msg = t.getMessage();
+        if (msg == null || msg.trim().isEmpty()) msg = t.getClass().getSimpleName();
+        msg = msg.trim().replace('\n', ' ').replace('\r', ' ').replaceAll("\\s+", " ");
+        return msg.length() > 180 ? msg.substring(0, 180) + "…" : msg;
     }
 
     /**

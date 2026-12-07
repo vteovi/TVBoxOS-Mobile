@@ -291,7 +291,10 @@ public class PlayFragment extends BaseLazyFragment {
 
             @Override
             public void errReplay() {
-                // 先自动重试一次（只重试，不换播放器、绝不自动拉起外部播放器）
+                // Exo 认不出容器时先换 IJK（FFmpeg 内核）再放一次：AVI/RMVB/WMV/MPEG-PS
+                // 这类容器 Exo 根本没有解析器，原样重试几次也是同一个结果。
+                if (autoFallbackToIjk()) return;
+                // 其余情况先自动重试一次（只重试，不换播放器、绝不自动拉起外部播放器）
                 if (autoRetry()) return;
                 if (!isAdded()) return;
                 final String detail = buildPlaybackErrorDetail();
@@ -698,6 +701,13 @@ public class PlayFragment extends BaseLazyFragment {
         if (TextUtils.isEmpty(err))
             err = "播放器没有返回具体错误，多见于地址失效、缺少 Referer/UA，或协议不被支持";
         sb.append("\n错误：").append(err);
+        if (PlayerError.getCode() == 3002) {
+            // 3002 最容易被误读成「源挂了」：其实要么是 Exo 没有这种容器的解析器，
+            // 要么是这个地址根本没返回视频（网页/JSON 错误页、链接过期、需要 Referer/UA）
+            sb.append("\n说明：Exo 没有这个文件的容器解析器（AVI、RMVB、WMV、MPEG-PS 等），")
+                    .append("或者这个地址返回的其实是网页/错误页（缺 Referer/UA、链接过期）。")
+                    .append("已自动试过 IJK；仍失败可点「换个内置播放器」或「用外部播放器打开」。");
+        }
         if (!TextUtils.isEmpty(mCurrentUrl)) {
             String u = mCurrentUrl;
             if (u.length() > 220) u = u.substring(0, 220) + "…";
@@ -1465,6 +1475,13 @@ public class PlayFragment extends BaseLazyFragment {
 
     private int autoRetryCount = 0;
     /**
+     * 已经为哪个地址做过「Exo → IJK」的自动兜底。
+     *
+     * <p>只兜底一次，避免「Exo 失败 → IJK 失败 → 用户切回 Exo → 又自动切 IJK」来回跳；
+     * 换一集（地址变了）会重新允许兜底。</p>
+     */
+    private String ijkFallbackUrl = null;
+    /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
      * <p>网盘源需要扫码/登录时，spider 会自己弹一个「请选择任意网盘扫码后即可播放」的窗口，
@@ -1496,6 +1513,52 @@ public class PlayFragment extends BaseLazyFragment {
             autoRetryCount = 0;
             return false;
         }
+    }
+
+    /**
+     * Exo 解析不了这个文件（容器类错误）时，临时改用 IJK 播放这一条。
+     *
+     * <p>为什么是 IJK：它跑的是 FFmpeg 解封装/解码，AVI、RMVB、WMV、MPEG-PS/MPG、FLV 这些
+     * Exo2 没有解析器的容器它都认，扩展名缺失或伪装成别的后缀的地址也能靠内容探测识别出来。
+     * IJK 本身也在内置播放器列表里，用户随时能用播放器按钮切回去。</p>
+     *
+     * <p>只改本次播放页的配置（{@code mVodPlayerCfg}），不写 Hawk、不写 {@code mVodInfo.playerCfg}，
+     * 所以不会把「你以后都用 IJK」这种偏好固化下来；退出播放页即恢复原设置。</p>
+     */
+    private boolean autoFallbackToIjk() {
+        int code = PlayerError.getCode();
+        // 3000 容器损坏 / 3001 清单损坏 / 3002 容器格式不支持 / 3003 清单格式不支持
+        if (code != 3000 && code != 3001 && code != 3002 && code != 3003) return false;
+        if (TextUtils.isEmpty(mCurrentUrl) || mCurrentUrl.equals(ijkFallbackUrl)) return false;
+        int playerType;
+        try {
+            playerType = mVodPlayerCfg.getInt("pl");
+        } catch (Throwable th) {
+            return false;
+        }
+        // 只有 Exo（2）会报容器不支持；IJK/系统播放器报错说明它们的解封装也失败了
+        if (playerType != 2) return false;
+        // 网盘/本地代理地址里已经有自己的播放链路，不在这一层插队
+        if (mCurrentUrl.startsWith("proxy://")) return false;
+        ijkFallbackUrl = mCurrentUrl;
+        autoRetryCount = 0;
+        final String url = mCurrentUrl;
+        final HashMap<String, String> headers = mCurrentHeaders;
+        LOG.i("exo 容器不支持，改用 IJK 重放: " + url);
+        // IJK 的错误回调不在主线程，改配置/动播放器都得回主线程做
+        if (!isAdded()) return false;
+        requireActivity().runOnUiThread(() -> {
+            try {
+                mVodPlayerCfg.put("pl", 1);
+                mController.setPlayerConfig(mVodPlayerCfg);
+            } catch (Throwable th) {
+                th.printStackTrace();
+            }
+            ToastUtils.showShort("Exo 认不出这个视频的封装格式，已改用 IJK 播放器");
+            // 直接用当前地址重放，不再走一遍 playerContent（网盘源会因此再弹一次扫码窗）
+            playUrl(url, headers);
+        });
+        return true;
     }
 
     void autoRetryFromLoadFoundVideoUrls() {

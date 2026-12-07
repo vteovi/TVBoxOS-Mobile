@@ -67,6 +67,9 @@ public class OkGoHelper {
         builder.dns(dnsOverHttps);
 
         ExoMediaSourceHelper.getInstance(App.getInstance()).setOkClient(builder.build());
+        // 播放器也要跟接口用同一个 UA：源站做 UA 白名单时，Exo 原来发的
+        // "ExoPlayerLib/2.18.7..." 会被回一个网页，解析不出容器就报 3002
+        ExoMediaSourceHelper.getInstance(App.getInstance()).setUserAgent(ApiConfig.apiUserAgent());
     }
 
     public static DnsOverHttps dnsOverHttps = null;
@@ -178,6 +181,8 @@ public class OkGoHelper {
     public static void applyUserAgent() {
         try {
             HttpHeaders.setUserAgent(ApiConfig.apiUserAgent());
+            // 播放器（Exo 数据源）同步换 UA，设置里改完下一集就生效
+            ExoMediaSourceHelper.getInstance(App.getInstance()).setUserAgent(ApiConfig.apiUserAgent());
         } catch (Throwable th) {
             th.printStackTrace();
         }
