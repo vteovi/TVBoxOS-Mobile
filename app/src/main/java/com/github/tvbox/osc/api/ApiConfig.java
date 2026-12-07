@@ -78,6 +78,8 @@ public class ApiConfig {
 
     private JarLoader jarLoader = new JarLoader();
     private JsLoader jsLoader = new JsLoader();
+    /** 内置 CPython 3.11 执行的 .py 爬虫源（与 jar / js 并列的第三种） */
+    private com.github.tvbox.osc.util.py.PyLoader pyLoader = new com.github.tvbox.osc.util.py.PyLoader();
 
     private String userAgent = "okhttp/3.15";
 
@@ -1531,6 +1533,11 @@ public class ApiConfig {
     public Spider getCSP(SourceBean sourceBean) {
         boolean js = sourceBean.getApi().endsWith(".js") || sourceBean.getApi().contains(".js?");
         if (js) return jsLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
+        // .py 源交给内置 CPython 3.11 运行时执行；jar 源仍然走 jarLoader（有些 py 源会顺带配 jar，
+        // 但 api 指向 .py 时脚本才是真入口，jar 只是历史残留）
+        if (com.github.tvbox.osc.util.py.PyLoader.isPython(sourceBean.getApi())) {
+            return pyLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt());
+        }
         return jarLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
     }
 
@@ -1545,7 +1552,11 @@ public class ApiConfig {
         try {
             // js 型源的代理是实例方法(见 JsSpider.proxyLocal), 走 jarLoader 永远拿不到;
             // 新版 spider 会把地址拼成 ?do=js, 必须按 do 分发。
-            if ("js".equals(param.get("do"))) {
+            if ("py".equals(param.get("do"))) {
+                // Python 源里的 getProxyUrl()/base.localProxy.Proxy.getUrl() 会拼出
+                // http://127.0.0.1:<port>/proxy?do=py&siteKey=xxx，由内置 CPython 实例处理
+                rs = pyLoader.proxyInvoke(param);
+            } else if ("js".equals(param.get("do"))) {
                 rs = jsLoader.proxyInvoke(param);
             } else {
                 rs = jarLoader.proxyInvoke(param);

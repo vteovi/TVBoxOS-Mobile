@@ -101,3 +101,5 @@ lint/tmp/
 
 # 构建/发布产物压缩包，不入库
 /*.zip
+# Python 运行时构建缓存（大文件，不入库）
+/tools/python-android/

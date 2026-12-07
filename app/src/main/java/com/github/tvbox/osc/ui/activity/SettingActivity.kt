@@ -28,6 +28,7 @@ import com.github.tvbox.osc.util.FileUtils
 import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.HistoryHelper
 import com.github.tvbox.osc.util.OkGoHelper
+import com.github.tvbox.osc.util.py.NativePythonEngine
 import com.github.tvbox.osc.util.PlayerHelper
 import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.LocalImport
@@ -282,6 +283,35 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         mBinding.llDeviceSync.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
             jumpActivity(DeviceSyncActivity::class.java)
+        }
+
+        refreshPythonStatus()
+
+        mBinding.llPython.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            if (!NativePythonEngine.isAvailable()) {
+                ToastUtils.showShort("当前安装包未内置 Python 运行时")
+                return@setOnClickListener
+            }
+            if (NativePythonEngine.isRuntimeReady()) {
+                ToastUtils.showShort("Python 运行时就绪，.py 爬虫源可以直接使用")
+                return@setOnClickListener
+            }
+            ToastUtils.showShort("正在初始化 Python 运行时，稍候…")
+            Thread {
+                try {
+                    NativePythonEngine.ensureRuntimeInitialized(this@SettingActivity)
+                    runOnUiThread {
+                        refreshPythonStatus()
+                        ToastUtils.showShort("Python 运行时初始化完成")
+                    }
+                } catch (th: Throwable) {
+                    runOnUiThread {
+                        refreshPythonStatus()
+                        ToastUtils.showShort("初始化失败：" + (th.message ?: th.javaClass.simpleName))
+                    }
+                }
+            }.start()
         }
 
         mBinding.llDns.setOnClickListener { v: View? ->
@@ -621,6 +651,15 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             overridePendingTransition(R.anim.fade_in, R.anim.fade_out)
         } else {
             super.onBackPressed()
+        }
+    }
+
+    /** 设置页显示内置 CPython 运行时的状态（未内置 / 点击初始化 / 已就绪）。 */
+    private fun refreshPythonStatus() {
+        mBinding.tvPythonStatus.text = when {
+            !NativePythonEngine.isAvailable() -> "未内置"
+            NativePythonEngine.isRuntimeReady() -> "已就绪"
+            else -> "点击初始化"
         }
     }
 
