@@ -716,8 +716,10 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
 
     private fun applyApiUa(ua: String) {
         Hawk.put(HawkConfig.API_UA, ua)
+        // OkGo 的全局头是静态的，改完要立刻同步，否则直连源还在用旧的 UA
+        OkGoHelper.applyUserAgent()
         refreshApiUaStatus()
-        ToastUtils.showShort(if (ua.isEmpty()) "已恢复默认 UA" else "已切换为 $ua，重新加载订阅后生效")
+        ToastUtils.showShort(if (ua.isEmpty()) "已恢复默认 UA，立即生效" else "已切换为 $ua，立即生效")
     }
 
     /** 设置页显示自定义接口 UA（空 = 默认 okhttp/3.15）。 */

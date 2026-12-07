@@ -278,6 +278,23 @@ public class ApiConfig {
                 });
     }
 
+    /**
+     * 把「不像配置」的返回内容整理成一段可读提示（HTML 去标签、压空白、截断）。
+     *
+     * <p>源站按客户端白名单拒绝时，返回的往往是一段中文说明或一张错误页，
+     * 这时只说「解析配置失败」会让人误以为是网络问题。JSON 内容不贴原文（字段缺失没参考价值）。
+     */
+    private static String describeNonConfig(String body) {
+        if (TextUtils.isEmpty(body)) return "";
+        String text = body.trim();
+        if (text.startsWith("{") || text.startsWith("[")) return "";
+        text = text.replaceAll("<[^>]+>", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (text.isEmpty()) return "";
+        if (text.length() > 160) text = text.substring(0, 160) + "…";
+        return "\n源站返回：" + text;
+    }
     private String describeCheckError(Response<String> response) {
         int code = response.code();
         if (code > 0) return "HTTP " + code;
@@ -681,8 +698,8 @@ public class ApiConfig {
                 .execute(new AbsCallback<String>() {
                     @Override
                     public void onSuccess(Response<String> response) {
+                        String json = response.body();
                         try {
-                            String json = response.body();
                             String hash = MD5.string2MD5(json);
                             // 内容没变：跳过重新解析，不打扰 UI（cacheHit 时尤其重要，避免无谓闪烁）
                             if (cacheHit && hash != null && hash.equals(cachedHash)) {
@@ -706,7 +723,9 @@ public class ApiConfig {
                         } catch (Throwable th) {
                             th.printStackTrace();
                             if (!cacheHit) {
-                                callback.error("解析配置失败");
+                                // 源站返回的不是配置（常见于「本接口仅限 XX 客户端使用」这类
+                                // 拒绝页），把可读文字带出来，用户才知道该换源还是该换 UA。
+                                callback.error("解析配置失败" + describeNonConfig(json));
                             }
                         }
                     }

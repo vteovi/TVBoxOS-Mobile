@@ -488,6 +488,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                     }
                 })
         }
+        // 实例是缓存的：换错误文案时必须同步刷新，否则第二次会继续显示上一条
+        errorTipDialog!!.setTipText(msg)
         if (!errorTipDialog!!.isShowing) errorTipDialog!!.show()
     }
 

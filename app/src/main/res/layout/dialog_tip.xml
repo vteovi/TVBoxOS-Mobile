@@ -30,17 +30,28 @@
 
         </com.hjq.bar.TitleBar>
 
-        <TextView
-            android:id="@+id/tipInfo"
-            android:layout_width="wrap_content"
+        <!-- 源站拒绝文案有时很长：放进 ScrollView，超过屏高一半就在框内滚动，
+             否则文本会把对话框撑出屏幕，用户只能看到前半句（长按可复制） -->
+        <ScrollView
+            android:id="@+id/tipScroll"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginVertical="20dp"
-            android:layout_gravity="center"
-            android:lineSpacingExtra="30dp"
-            android:lineSpacingMultiplier="0"
-            android:textAlignment="gravity"
-            android:textColor="@color/text_foreground"
-            tools:text="解析失败解析失败解析失败解析失败解析失败解析失败解析失败解析失败" />
+            android:overScrollMode="ifContentScrolls"
+            android:scrollbars="vertical">
+
+            <TextView
+                android:id="@+id/tipInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="4dp"
+                android:lineSpacingMultiplier="1.0"
+                android:textAlignment="gravity"
+                android:textColor="@color/text_foreground"
+                android:textSize="15sp"
+                tools:text="解析失败解析失败解析失败解析失败解析失败解析失败解析失败解析失败" />
+
+        </ScrollView>
 
         <LinearLayout
             android:layout_width="match_parent"
