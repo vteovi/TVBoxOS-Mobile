@@ -27,6 +27,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceError;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.ImageView;
@@ -222,6 +223,12 @@ public class PlayFragment extends BaseLazyFragment {
                         break;
                     case MSG_SNIFF_TIMEOUT:
                         sniffTimeoutTask.run();
+                        break;
+                    case MSG_SNIFF_CLICK:
+                        runSniffScript(SNIFF_CLICK_JS, null);
+                        break;
+                    case MSG_SNIFF_COLLECT:
+                        runSniffScript(SNIFF_COLLECT_JS, true);
                         break;
                 }
                 return false;
@@ -772,10 +779,30 @@ public class PlayFragment extends BaseLazyFragment {
         if (url.equals(sniffedUrl)) return false;
         sniffedUrl = url;
         sniffPendingDetail = pendingDetail == null ? "" : pendingDetail;
-        // 嗅探要真的加载页面（HTML+JS），播放器那套 UA（okhttp/x）会被网页直接回绝；
-        // 源站没在 playerContent 里给 webview 专用 UA 时，用桌面浏览器 UA 更接近 OK影视 的行为
-        if (TextUtils.isEmpty(webUserAgent)) {
+        // 诊断清零：嗅探失败时要能说清「页面到底加载成什么样、拦到了什么」
+        sniffActive = true;
+        sniffPageLoaded = false;
+        sniffPageError = "";
+        sniffInterceptCount = 0;
+        sniffAdCount = 0;
+        sniffFilterCount = 0;
+        sniffSuspects.clear();
+        // 嗅探要真的加载页面（HTML+JS）。播放器那套 UA（okhttp/x）会被网页直接回绝、
+        // 只给一个空壳，所以只要不是浏览器 UA 就换成桌面 Chrome（源站自己给了 webview 专用 UA 时保留）
+        if (TextUtils.isEmpty(webUserAgent)
+                || !webUserAgent.toLowerCase(java.util.Locale.ROOT).contains("mozilla")) {
             webUserAgent = com.github.tvbox.osc.util.parser.Utils.UaWinChrome;
+        }
+        // spider 常在 header 里塞播放器 UA，WebView 会拿它覆盖 settings 里的 UA，
+        // 等于白换。这里复制一份去掉 UA 给 WebView 用，原 headers 不动（播放还要用）
+        if (webHeaderMap != null && !webHeaderMap.isEmpty()) {
+            HashMap<String, String> sniffHeaders = new HashMap<>(webHeaderMap);
+            Iterator<String> it = sniffHeaders.keySet().iterator();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (k != null && k.equalsIgnoreCase("User-Agent")) it.remove();
+            }
+            webHeaderMap = sniffHeaders;
         }
         webUrl = url;
         initParseLoadFound();
@@ -794,12 +821,86 @@ public class PlayFragment extends BaseLazyFragment {
             if (!isAdded()) return;
             stopLoadWebView(false);
             setTip("播放失败，点此查看详情", false, true);
+            sniffActive = false;
             String extra = "\n说明：这个地址返回的是网页，已经用网页嗅探找过，没抓到可播的直链。"
                     + "\n常见原因：页面要点一下播放/过验证（滑块、Cloudflare），或需要登录 Cookie；"
                     + "\n可先用「用外部播放器打开」验证地址本身，或换一个源。";
-            showPlaybackErrorDialog(sniffPendingDetail.isEmpty() ? extra.trim() : sniffPendingDetail + extra);
+            String diag = "\n" + sniffDiagText();
+            showPlaybackErrorDialog((sniffPendingDetail.isEmpty() ? "" : sniffPendingDetail + "\n")
+                    + extra.trim() + diag);
         }
     };
+
+    /** 在嗅探页面上跑一段脚本；collect=true 时把读到的媒体地址交给播放器 */
+    private void runSniffScript(String script, Boolean collect) {
+        if (!sniffActive || mSysWebView == null || !isAdded()) return;
+        try {
+            mSysWebView.evaluateJavascript(script, value -> {
+                if (collect == null || !collect || !sniffActive) return;
+                if (TextUtils.isEmpty(value) || "null".equals(value) || "[]".equals(value)) return;
+                try {
+                    org.json.JSONArray arr = new org.json.JSONArray(value);
+                    for (int i = 0; i < arr.length(); i++) {
+                        String u = arr.optString(i, "");
+                        if (!MediaProbe.canProbe(u) || !looksLikeMediaUrl(u)) continue;
+                        LOG.i("网页嗅探从页面取到地址: " + u);
+                        sniffActive = false;
+                        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                        mHandler.removeMessages(MSG_SNIFF_CLICK);
+                        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        stopLoadWebView(false);
+                        playUrl(u, webHeaderMap);
+                        return;
+                    }
+                } catch (Throwable th) {
+                    th.printStackTrace();
+                }
+            });
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
+
+    /** 页面里取到的地址是不是媒体文件（blob:/data: 已在脚本里过滤） */
+    private static boolean looksLikeMediaUrl(String url) {
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".flv")
+                || lower.contains(".mpd") || lower.contains(".mkv") || lower.contains(".m4v")
+                || lower.contains(".mov") || lower.contains(".webm");
+    }
+
+    /** 嗅探失败时给一句能定位问题的话：页面加载失败？一个请求都没拦到？只看到分片？ */
+    private String sniffDiagText() {
+        StringBuilder sb = new StringBuilder("嗅探诊断：");
+        if (!TextUtils.isEmpty(sniffPageError)) {
+            sb.append(sniffPageError);
+        } else if (sniffPageLoaded) {
+            sb.append("页面已加载完成");
+        } else {
+            sb.append("页面一直没加载完（网络/证书被卡住，或站点要求登录）");
+        }
+        sb.append(" · 拦到 ").append(sniffInterceptCount).append(" 个请求");
+        if (sniffAdCount > 0) sb.append("（广告 ").append(sniffAdCount).append("）");
+        if (sniffFilterCount > 0) sb.append("（被规则过滤 ").append(sniffFilterCount).append("）");
+        if (sniffSuspects.isEmpty()) {
+            sb.append(" · 其中没有媒体请求（页面可能没触发播放）");
+        } else {
+            sb.append(" · 看到媒体分片但没有清单：");
+            for (String u : sniffSuspects) sb.append("\n  ").append(u);
+        }
+        return sb.toString();
+    }
+
+    /** 记录「像媒体但不可直接播」的地址（.ts/.m4s 分片），最多留 3 条 */
+    private void noteSniffSuspect(String url) {
+        if (sniffSuspects.size() >= 3 || TextUtils.isEmpty(url)) return;
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        boolean media = lower.contains(".ts") || lower.contains(".m4s") || lower.contains(".mpd")
+                || lower.contains("mime=video") || lower.contains("type=video");
+        if (!media) return;
+        String show = url.length() > 90 ? url.substring(0, 90) + "…" : url;
+        sniffSuspects.add(show);
+    }
 
     /** 粗判：地址以网页后缀结尾，基本不可能是媒体文件，不必先让播放器白试一遍 */
     private static boolean looksLikeWebPageUrl(String url) {
@@ -1592,12 +1693,48 @@ public class PlayFragment extends BaseLazyFragment {
     private boolean addressProbing = false;
     /** 网页嗅探超时消息（100 已被原来的嗅探错误占用） */
     private static final int MSG_SNIFF_TIMEOUT = 101;
+    /** 替用户点一下页面上的播放按钮 */
+    private static final int MSG_SNIFF_CLICK = 102;
+    /** 从页面里读 video 当前地址（很多播放器把真实源挂在 video 上） */
+    private static final int MSG_SNIFF_COLLECT = 103;
     /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
     private static final long SNIFF_TIMEOUT_MS = 20_000L;
     /** 已经为哪个地址做过网页嗅探：同一地址只嗅一次，避免失败后反复加载页面 */
     private String sniffedUrl = null;
     /** 嗅探前的失败详情，嗅探也没成功时拼进弹窗 */
     private String sniffPendingDetail = "";
+    /** 嗅探是否在进行：拦截统计、诊断、自动取源都只在这个期间做 */
+    private boolean sniffActive = false;
+    private boolean sniffPageLoaded = false;
+    /** 页面级错误（域名解析失败/证书/HTTP 4xx-5xx），比「没抓到媒体」更能说明问题 */
+    private String sniffPageError = "";
+    private int sniffInterceptCount = 0;
+    private int sniffAdCount = 0;
+    private int sniffFilterCount = 0;
+    /** 像媒体但没被判定成可播的地址（.ts 分片、.m4s 等），嗅探失败时列出来 */
+    private final ArrayList<String> sniffSuspects = new ArrayList<>();
+
+    /** 从页面里读 video 的当前地址：hls.js/jwplayer 这类播放器会把真实源挂在 video 或全局对象上 */
+    private static final String SNIFF_COLLECT_JS =
+            "(function(){var out=[];function push(u){if(u&&typeof u==='string'&&u.indexOf('blob:')!==0"
+            + "&&u.indexOf('data:')!==0&&out.indexOf(u)<0)out.push(u);}"
+            + "try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];"
+            + "push(v.currentSrc);push(v.src);var ss=v.querySelectorAll('source');"
+            + "for(var j=0;j<ss.length;j++)push(ss[j].src);}"
+            + "if(window.jwplayer){try{var p=window.jwplayer();var it=p&&p.getPlaylistItem&&p.getPlaylistItem();"
+            + "if(it)push(it.file);}catch(e){}}"
+            + "if(window.videojs&&window.videojs.getPlayers){try{var pls=window.videojs.getPlayers();"
+            + "for(var k in pls){var c=pls[k].currentSrc&&pls[k].currentSrc();if(c)push(c);}}catch(e){}}"
+            + "}catch(e){}return out;})()";
+
+    /** 页面要点一下才开始加载视频：替用户点一次（常见播放按钮的 class/id） */
+    private static final String SNIFF_CLICK_JS =
+            "(function(){var sel=['.vjs-big-play-button','.play-button','.btn-play','.big-play','#play',"
+            + "'button[aria-label*=\"lay\"]','[class*=\"play-btn\"]'];"
+            + "for(var i=0;i<sel.length;i++){var b=document.querySelector(sel[i]);"
+            + "if(b){try{b.click();return sel[i];}catch(e){}}}"
+            + "var v=document.querySelector('video');if(v){try{v.play();return 'video.play';}catch(e){}}"
+            + "return '';})()";
     /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
@@ -1836,6 +1973,9 @@ public class PlayFragment extends BaseLazyFragment {
     void stopParse() {
         mHandler.removeMessages(100);
         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+        mHandler.removeMessages(MSG_SNIFF_CLICK);
+        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+        sniffActive = false;
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("json_jx");
         try {
@@ -2218,6 +2358,20 @@ public class PlayFragment extends BaseLazyFragment {
                 if (webUserAgent != null) {
                     mSysWebView.getSettings().setUserAgentString(webUserAgent);
                 }
+                if (sniffActive) {
+                    // 嗅探页面时不能屏蔽图片：有些播放器要等图片/资源加载完才初始化播放，
+                    // 图片被挡掉就永远不触发视频请求（这是「页面加载完成却一个媒体请求都没有」的常见原因）
+                    mSysWebView.getSettings().setBlockNetworkImage(false);
+                    mSysWebView.getSettings().setLoadsImagesAutomatically(true);
+                    mSysWebView.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        mSysWebView.getSettings().setMixedContentMode(
+                                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                    }
+                    // 视频托管站的播放器常嵌在 iframe 里，需要第三方 Cookie
+                    CookieManager.getInstance().setAcceptCookie(true);
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(mSysWebView, true);
+                }
                 //mSysWebView.clearCache(true);
                 if (webHeaderMap != null) {
                     mSysWebView.loadUrl(url, webHeaderMap);
@@ -2360,6 +2514,13 @@ public class PlayFragment extends BaseLazyFragment {
         settings.setDatabaseEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setJavaScriptEnabled(true);
+        // 播放页的播放器经常 window.open / 嵌 iframe，放开这些限制成功率高得多
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        }
+        CookieManager.getInstance().setAcceptCookie(true);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
             settings.setMediaPlaybackRequiresUserGesture(false);
@@ -2437,8 +2598,43 @@ public class PlayFragment extends BaseLazyFragment {
         }
 
         @Override
+        public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+            super.onReceivedError(view, errorCode, description, failingUrl);
+            if (!sniffActive) return;
+            sniffPageError = "页面加载失败：" + description;
+            LOG.i("嗅探页面加载失败: " + description + " " + failingUrl);
+        }
+
+        @Override
+        @TargetApi(Build.VERSION_CODES.M)
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            super.onReceivedError(view, request, error);
+            if (!sniffActive || request == null || !request.isForMainFrame()) return;
+            sniffPageError = "页面加载失败：" + (error == null ? "" : error.getDescription());
+        }
+
+        @Override
+        @TargetApi(Build.VERSION_CODES.M)
+        public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                        WebResourceResponse errorResponse) {
+            super.onReceivedHttpError(view, request, errorResponse);
+            if (!sniffActive || request == null || !request.isForMainFrame()) return;
+            sniffPageError = "页面返回 HTTP " + (errorResponse == null ? "" : errorResponse.getStatusCode());
+        }
+
+        @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            // 嗅探期间：页面加载完不代表视频开始加载，先替用户点一下播放按钮，
+            // 再读几次 video 的当前地址（hls.js/jwplayer 会把真实源挂在它上面）
+            if (sniffActive && !sniffPageLoaded) {
+                sniffPageLoaded = true;
+                mHandler.removeMessages(MSG_SNIFF_CLICK);
+                mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 1_500L);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 3_000L);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 6_500L);
+            }
             String click = sourceBean.getClickSelector();
             LOG.i("onPageFinished url:" + url);
 
@@ -2464,8 +2660,10 @@ public class PlayFragment extends BaseLazyFragment {
                 return null;
             }
 
+            if (sniffActive) sniffInterceptCount++;
             boolean isFilter = VideoParseRuler.isFilter(webUrl, url);
             if (isFilter) {
+                if (sniffActive) sniffFilterCount++;
                 LOG.i("shouldInterceptLoadRequest filter:" + url);
                 return null;
             }
@@ -2478,6 +2676,7 @@ public class PlayFragment extends BaseLazyFragment {
                 ad = Boolean.TRUE.equals(loadedUrls.get(url));
             }
 
+            if (ad && sniffActive) sniffAdCount++;
             if (!ad) {
                 if (checkVideoFormat(url)) {
                     loadFoundVideoUrls.add(url);
@@ -2488,12 +2687,19 @@ public class PlayFragment extends BaseLazyFragment {
                         mHandler.removeMessages(100);
                         // 嗅探成功：撤掉超时，否则 20 秒后会把已经开始的播放打断
                         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                        mHandler.removeMessages(MSG_SNIFF_CLICK);
+                        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        sniffActive = false;
                         String cookie = CookieManager.getInstance().getCookie(url);
                         if (!TextUtils.isEmpty(cookie))
                             headers.put("Cookie", " " + cookie);//携带cookie
                         playUrl(url, headers);
                         stopLoadWebView(false);
                     }
+                } else if (sniffActive) {
+                    // 像媒体却没被判定成可播：多半是 .ts/.m4s 分片（页面用 hls.js 拼流），
+                    // 记下来，嗅探失败时能说明「只看到分片、没看到清单」
+                    noteSniffSuspect(url);
                 }
             }
 
