@@ -1107,6 +1107,76 @@ public class PlayFragment extends BaseLazyFragment {
                 || code == -10000 || code == -1007 || code == -1010;
     }
 
+    /** 爬虫最近一次 playerContent 的原始返回（脱敏后），用于说清「为什么落到网页嗅探」 */
+    private String lastSpiderRaw = "";
+
+    /**
+     * 把「源是什么、爬虫返回了什么」拼在失败详情最前面。
+     *
+     * <p>这一行能一次分清三种情况：<br>
+     * 1. 爬虫返回的是<b>直链</b>（m3u8/mp4）——问题在播放器/请求头，和网页无关；<br>
+     * 2. 爬虫返回的是<b>网页</b>且 {@code parse=1}——它要求客户端用解析接口把网页解析成直链，
+     *    这时开网页嗅探只是兜底，真正的解法是给一个能用的解析接口；<br>
+     * 3. 爬虫返回的是<b>网页</b>且 {@code parse=0}——爬虫自己没解析出来（脚本内部降级），
+     *    该修的是爬虫/运行时，不是嗅探。</p>
+     */
+    private String withSourceSummary(String detail) {
+        if (TextUtils.isEmpty(lastSpiderRaw)) return detail;
+        if (detail != null && detail.contains("爬虫返回：")) return detail;
+        return sourceKindText() + "\n爬虫返回：" + lastSpiderRaw + "\n\n" + detail;
+    }
+
+    /** 这个源是哪一类爬虫：.py（内置 CPython）/ .js / jar（含 csp_ 云爬虫）/ 采集站 */
+    private String sourceKindText() {
+        try {
+            SourceBean sb = ApiConfig.get().getSource(sourceKey);
+            if (sb == null) return "来源：未知站点";
+            String api = sb.getApi() == null ? "" : sb.getApi();
+            String kind;
+            if (com.github.tvbox.osc.util.py.PyLoader.isPython(api)) {
+                kind = "Python 爬虫（内置 CPython 3.11 执行）";
+            } else if (api.endsWith(".js") || api.contains(".js?")) {
+                kind = "JS 爬虫";
+            } else if (sb.getType() == 3) {
+                kind = "jar 爬虫（csp_ 云爬虫也在 jar 里跑）";
+            } else {
+                kind = "采集站（非爬虫，直接给地址）";
+            }
+            return "来源：" + kind + " · " + (sb.getName() == null ? "" : sb.getName());
+        } catch (Throwable th) {
+            return "来源：未知";
+        }
+    }
+
+    /**
+     * 把爬虫返回的 JSON 压成一行：parse / url 类型 / 有没有 header。
+     *
+     * <p>header 只写「有」，不把 Cookie 之类贴进弹窗；url 只留 90 字，够看出是网页还是直链。</p>
+     */
+    private String briefSpiderResult(org.json.JSONObject info) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            String parse = info.optString("parse", "");
+            String jx = info.optString("jx", "");
+            String url = info.optString("url", "");
+            String playUrl = info.optString("playUrl", "");
+            sb.append("parse=").append(parse.isEmpty() ? "未给(默认按1)" : parse);
+            if (!jx.isEmpty()) sb.append(" jx=").append(jx);
+            sb.append(" · url=");
+            if (url.isEmpty()) {
+                sb.append("空");
+            } else {
+                sb.append(looksLikeWebPageUrl(url) ? "网页 " : (looksLikeMediaUrl(url) ? "直链 " : ""))
+                  .append(url.length() > 90 ? url.substring(0, 90) + "…" : url);
+            }
+            if (!playUrl.isEmpty()) sb.append(" · playUrl=").append(playUrl);
+            sb.append(" · header=").append(info.has("header") ? "有" : "无");
+            return sb.toString();
+        } catch (Throwable th) {
+            return "";
+        }
+    }
+
     /**
      * 播放失败弹窗：先让用户看清原因，再由用户决定重试 / 换内置播放器 / 用外部播放器。
      *
@@ -1117,10 +1187,13 @@ public class PlayFragment extends BaseLazyFragment {
         if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
         if (playErrorDialogShowing) return;
         playErrorDialogShowing = true;
+        // 先把「爬虫这一层到底交给我们什么」写进弹窗：开网页嗅探是因为爬虫给的就是网页，
+        // 不是因为嗅探抢了爬虫的活。不写这一行，用户只能看到「打不开」。
+        final String message = withSourceSummary(detail);
         final String[] items = new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
         AlertDialog dialog = new AlertDialog.Builder(requireContext())
                 .setTitle("播放失败")
-                .setMessage(detail + "\n\n（长按上面的文字可直接选中复制）")
+                .setMessage(message + "\n\n（长按上面的文字可直接选中复制）")
                 .setItems(items, (dialog1, which) -> {
                     dialog1.dismiss();
                     switch (which) {
@@ -1136,7 +1209,7 @@ public class PlayFragment extends BaseLazyFragment {
                             openExternalPlayerManually();
                             break;
                         case 3:
-                            copyPlayError(detail);
+                            copyPlayError(message);
                             break;
                     }
                 })
@@ -1149,7 +1222,7 @@ public class PlayFragment extends BaseLazyFragment {
         if (msgView != null) {
             msgView.setTextIsSelectable(true);
             msgView.setOnLongClickListener(v -> {
-                copyPlayError(detail);
+                copyPlayError(message);
                 return true;
             });
         }
@@ -1665,6 +1738,7 @@ public class PlayFragment extends BaseLazyFragment {
             if (info != null) {
                 try {
                     progressKey = info.optString("proKey", null);
+                    lastSpiderRaw = briefSpiderResult(info);
                     boolean parse = info.optString("parse", "1").equals("1");
                     boolean jx = info.optString("jx", "0").equals("1");
                     playSubtitle = info.optString("subt", /*"https://dash.akamaized.net/akamai/test/caption_test/ElephantsDream/ElephantsDream_en.vtt"*/"");
@@ -2193,6 +2267,15 @@ public class PlayFragment extends BaseLazyFragment {
         mController.showParse(useParse);
         if (useParse) {
             parseBean = ApiConfig.get().getDefaultParse();
+            if (parseBean == null) {
+                // 订阅里一个解析接口都没有（parseBeanList 为空，超级解析也不会挂上）：
+                // 原来直接把 null 交给 doParse，NPE 被外层 try/catch 吞掉，用户看到的是
+                // 「点了播放没反应」。这里退回网页嗅探，至少能自己从页面里把直链抓出来。
+                parseBean = new ParseBean();
+                parseBean.setType(0);
+                parseBean.setUrl(webUrl == null ? "" : webUrl);
+                LOG.i("订阅里没有解析接口，改用网页嗅探: " + webUrl);
+            }
         } else {
             if (playUrl.startsWith("json:")) {
                 parseBean = new ParseBean();
