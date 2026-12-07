@@ -234,19 +234,12 @@ public class PlayFragment extends BaseLazyFragment {
                         runSniffScript(SNIFF_COLLECT_JS, true);
                         break;
                     case MSG_SUPERPARSE_WEB:
-                        // json 解析器在 8 秒内都没出结果，才打开 web 解析器聚合页兜底。
-                        // 以前是「立刻打开聚合页 + 并行 json」，用户第一眼看到的就是聚合页
-                        // （里面全是各解析站的页面，多数满屏广告），误以为是我们的播放页坏了
-                        if (isAdded() && mActivity != null && !mActivity.isFinishing()
-                                && msg.obj instanceof String) {
-                            String page = (String) msg.obj;
-                            if (!TextUtils.isEmpty(page)) {
-                                stopLoadWebView(false);
-                                setTip("解析器都没出结果，正在用网页兜底", true, false);
-                                mHandler.removeMessages(100);
-                                mHandler.sendEmptyMessageDelayed(100, 20 * 1000);
-                                loadWebView(page);
-                            }
+                        // json 解析器到这个点还没出结果就报错，不再打开 web 解析器聚合页。
+                        // 那个聚合页里全是各家的解析站页面（多数满屏广告），
+                        // 打开了还得用户自己去点播放按钮，点了也未必对 —— 不如直接说清楚。
+                        if (isAdded() && !playErrorDialogShowing) {
+                            showPlaybackErrorDialog("所有解析接口都没有解析出可播地址。\n"
+                                    + "常见原因：解析接口失效、站点换了取流方式，或者这个站的播放页需要特定解析器。");
                         }
                         break;
                     case MSG_SNIFF_GIVEUP:
@@ -967,132 +960,6 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
-    /**
-     * 执行订阅规则：先跑 script（按顺序），再按 click 里的选择器点。
-     *
-     * <p>这就是 Fongmi 在网页里「点得对」的全部秘密——不是靠猜按钮位置，而是订阅作者在
-     * {@code rules} 里写明了 {@code click: [".play-btn"]} 这类选择器，客户端照着点。
-     * 我们的差别在于：没有这条规则时绝不点任何东西，避免点到广告/暂停。</p>
-     */
-    private void applySniffRule() {
-        final SniffRule rule = sniffRule;
-        if (!sniffActive || rule == null || mSysWebView == null || !isAdded()) return;
-        final int gen = sniffPageGen;
-        final List<String> clicks = rule.getClick();
-        if (!rule.getScript().isEmpty() && !sniffRuleScriptDone) {
-            sniffRuleScriptDone = true;
-            LOG.i("嗅探规则 " + rule.getName() + "：先跑 " + rule.getScript().size() + " 段脚本");
-            runRuleScripts(rule.getScript(), 0, gen,
-                    () -> clickRuleSelectors(clicks, 0, 0, gen));
-        } else if (!clicks.isEmpty()) {
-            LOG.i("嗅探规则 " + rule.getName() + "：按选择器点 " + clicks.size() + " 个");
-            clickRuleSelectors(clicks, 0, 0, gen);
-        }
-    }
-
-    /** 按顺序执行规则里的 JS；全部跑完（或页面已换）后回调 */
-    private void runRuleScripts(final List<String> scripts, final int index, final int gen,
-                                final Runnable done) {
-        if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
-        if (index >= scripts.size()) {
-            if (done != null) done.run();
-            return;
-        }
-        String js = scripts.get(index);
-        if (TextUtils.isEmpty(js)) {
-            runRuleScripts(scripts, index + 1, gen, done);
-            return;
-        }
-        try {
-            mSysWebView.evaluateJavascript(js, value -> runRuleScripts(scripts, index + 1, gen, done));
-        } catch (Throwable th) {
-            th.printStackTrace();
-            runRuleScripts(scripts, index + 1, gen, done);
-        }
-    }
-
-    /**
-     * 按规则里的选择器点一次：量出元素中心，再送一对真实触摸（DOWN/UP）。
-     *
-     * <p>只对规则写明的选择器这么做；元素还没出现时每 250ms 重试，最多 20 次，
-     * 出现不了就跳过这一个选择器，绝不改成「点页面正中」这种猜法。</p>
-     */
-    private void clickRuleSelectors(final List<String> selectors, final int index,
-                                    final int attempt, final int gen) {
-        if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
-        if (selectors == null || index >= selectors.size()) return;
-        final String selector = selectors.get(index);
-        if (TextUtils.isEmpty(selector)) {
-            clickRuleSelectors(selectors, index + 1, 0, gen);
-            return;
-        }
-        String js = "(function(){var e=document.querySelector(" + org.json.JSONObject.quote(selector) + ");"
-                + "if(!e)return null;try{e.scrollIntoView({block:'center',inline:'center'});}catch(x){}"
-                + "var r=e.getBoundingClientRect(),s=window.getComputedStyle(e);"
-                + "if(!r||r.width<=0||r.height<=0)return null;"
-                + "if(s&&(s.display==='none'||s.visibility==='hidden'))return null;"
-                + "return [r.left+r.width/2,r.top+r.height/2,window.innerWidth,window.innerHeight];})()";
-        try {
-            mSysWebView.evaluateJavascript(js, value -> {
-                if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
-                if (value == null || "null".equals(value) || "[]".equals(value)) {
-                    if (attempt + 1 < SNIFF_CLICK_ATTEMPTS) {
-                        mHandler.postDelayed(() -> clickRuleSelectors(selectors, index, attempt + 1, gen),
-                                SNIFF_CLICK_RETRY_MS);
-                    }
-                    return;
-                }
-                try {
-                    org.json.JSONArray arr = new org.json.JSONArray(value);
-                    float vw = (float) arr.optDouble(2, 0);
-                    float vh = (float) arr.optDouble(3, 0);
-                    if (vw <= 0 || vh <= 0) return;
-                    // CSS 像素 → 控件坐标：页面可能被缩放，不能当 1:1
-                    float sx = (float) arr.optDouble(0, 0) * mSysWebView.getWidth() / vw;
-                    float sy = (float) arr.optDouble(1, 0) * mSysWebView.getHeight() / vh;
-                    LOG.i("规则点击 " + selector + " @(" + (int) sx + "," + (int) sy + ")");
-                    dispatchRuleTap(sx, sy);
-                } catch (Throwable th) {
-                    th.printStackTrace();
-                }
-                mHandler.postDelayed(() -> clickRuleSelectors(selectors, index + 1, 0, gen),
-                        SNIFF_CLICK_RETRY_MS);
-            });
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
-    }
-
-    /** 往嗅探 WebView 送一对 DOWN/UP，算一次正常点击 */
-    private void dispatchRuleTap(final float x, final float y) {
-        if (mSysWebView == null || !isAdded()) return;
-        requireActivity().runOnUiThread(() -> {
-            if (mSysWebView == null) return;
-            try {
-                final long downTime = SystemClock.uptimeMillis();
-                MotionEvent down = MotionEvent.obtain(downTime, downTime,
-                        MotionEvent.ACTION_DOWN, x, y, 0);
-                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                mSysWebView.dispatchTouchEvent(down);
-                down.recycle();
-                mHandler.postDelayed(() -> {
-                    if (mSysWebView == null) return;
-                    try {
-                        MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(),
-                                MotionEvent.ACTION_UP, x, y, 0);
-                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                        mSysWebView.dispatchTouchEvent(up);
-                        up.recycle();
-                    } catch (Throwable th) {
-                        th.printStackTrace();
-                    }
-                }, SNIFF_CLICK_UP_MS);
-            } catch (Throwable th) {
-                th.printStackTrace();
-            }
-        });
-    }
-
     /** 在嗅探页面上跑一段脚本；collect=true 时把读到的媒体地址交给播放器 */
     private void runSniffScript(String script, Boolean collect) {
         if (!sniffActive || mSysWebView == null || !isAdded()) return;
@@ -1365,10 +1232,9 @@ public class PlayFragment extends BaseLazyFragment {
         // 先把「爬虫这一层到底交给我们什么」写进弹窗：开网页嗅探是因为爬虫给的就是网页，
         // 不是因为嗅探抢了爬虫的活。不写这一行，用户只能看到「打不开」。
         final String message = withSourceSummary(detail);
-        final boolean canSniff = playErrorCanSniff && !TextUtils.isEmpty(mCurrentUrl);
-        final String[] items = canSniff
-                ? new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板", "用网页嗅探试试"}
-                : new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
+        // 只给「重试 / 换内核 / 外部播放 / 复制」。不再提供「用网页嗅探试试」：
+        // 打开的多是广告页，还得手动点里面的播放按钮，点了也未必对。
+        final String[] items = new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
         AlertDialog dialog = new AlertDialog.Builder(requireContext())
                 .setTitle("播放失败")
                 .setMessage(message + "\n\n（长按上面的文字可直接选中复制）")
@@ -1388,10 +1254,6 @@ public class PlayFragment extends BaseLazyFragment {
                             break;
                         case 3:
                             copyPlayError(message);
-                            break;
-                        case 4:
-                            // 用户明确点了才开：页面多是广告页，自动开会被当成「我们搞错了播放页」
-                            startWebSniff(mCurrentUrl, message);
                             break;
                     }
                 })
@@ -1977,23 +1839,16 @@ public class PlayFragment extends BaseLazyFragment {
                     } else {
                         mController.showParse(false);
                         final String target = playUrl + url;
-                        final HashMap<String, String> targetHeaders = headers;
-                        // 爬虫给的地址不是直链（网页 / 站点根地址）时别急着交给播放器：
-                        // 先让 App 自己的 OkHttp 从页面里把播放页和 m3u8 挖出来。
-                        // Python 爬虫解析播放列表失败时最典型的返回就是 self.host，
-                        // 交给播放器只会换来 Exo 3002 / IJK -10000，白等十几秒。
-                        Runnable webFallback = () -> {
-                            if (looksLikeWebPageUrl(target)) {
-                                webUrl = target;
-                                if (pageSourceSniff(() -> {
-                                    if (!startWebSniff(target, "")) playUrl(target, targetHeaders);
-                                })) return;
-                                if (startWebSniff(target, "")) return;
-                            }
-                            playUrl(target, targetHeaders);
-                        };
-                        if (crawlerPageSniff(target, webFallback)) return;
-                        webFallback.run();
+                        // 爬虫给的是网页（.html / 站点根地址）就直接报错，不再折腾：
+                        // 不开网页、不点页面里的按钮、也不猜。页面上点中的十有八九是广告，
+                        // 自动开网页还会让人以为「播放页找错了」，不如把诊断信息摆出来。
+                        if (looksLikeWebPageUrl(target) && !looksLikeMediaUrl(target)) {
+                            mCurrentUrl = target;
+                            mCurrentHeaders = headers;
+                            showPlaybackErrorDialog("爬虫没有给出可播地址，它返回的是一张网页：\n" + target);
+                            return;
+                        }
+                        playUrl(target, headers);
                     }
                 } catch (Throwable th) {
                     LogUtils.e(th.toString());
@@ -2503,84 +2358,6 @@ public class PlayFragment extends BaseLazyFragment {
         return true;
     }
 
-    /**
-     * 爬虫给的地址不像直链时，用 App 自己的 OkHttp 去页面里找。
-     *
-     * <p>起点优先用爬虫<b>刚刚请求过的详情页</b>：脚本虽然没解析出播放地址，
-     * 但那个页面确实是这一部片的详情页 —— 诊断里的请求记录就是现成的线索。
-     * 拿不到再退回爬虫返回的地址。找到 m3u8 就直接播，找不到交给 {@code onMiss} 走原来的兜底。</p>
-     *
-     * @return true 表示已经接管（结果通过回调返回），false 表示这次不归它管
-     */
-    private boolean crawlerPageSniff(String target, final Runnable onMiss) {
-        if (TextUtils.isEmpty(target) || !target.startsWith("http")) return false;
-        if (looksLikeMediaUrl(target)) return false;
-        final String seed = pickSniffSeed(target);
-        if (TextUtils.isEmpty(seed) || seed.equals(pageSniffUrl)) return false;
-        pageSniffUrl = seed;
-        webUrl = seed;
-        setTip("正在从页面里找播放地址", true, false);
-        PageSniffer.discover(seed, mVodInfo == null ? "" : mVodInfo.id, webUserAgent, webHeaderMap,
-                new PageSniffer.Callback() {
-                    @Override
-                    public void onFound(final String mediaUrl, final HashMap<String, String> headers) {
-                        if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
-                        requireActivity().runOnUiThread(() -> {
-                            LOG.i("页面发现直链: " + mediaUrl);
-                            playUrl(mediaUrl, headers);
-                        });
-                    }
-
-                    @Override
-                    public void onNone(String reason) {
-                        if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
-                        requireActivity().runOnUiThread(() -> {
-                            LOG.i("页面发现失败(" + reason + "): " + seed);
-                            if (onMiss != null) onMiss.run();
-                        });
-                    }
-                });
-        return true;
-    }
-
-    /**
-     * 从爬虫的请求记录里挑一条「像详情页」的地址当抓取起点。
-     *
-     * <p>优先挑 URL 里带本片 id 的那条（连续看多部片时，deque 里还留着上一部的记录）；
-     * 都没有就用爬虫返回的地址兜底。</p>
-     */
-    private String pickSniffSeed(String target) {
-        String vodId = mVodInfo == null || TextUtils.isEmpty(mVodInfo.id) ? "" : mVodInfo.id.trim();
-        String seed = "";
-        String fallback = "";
-        if (!TextUtils.isEmpty(lastSpiderDiagJson)) {
-            try {
-                org.json.JSONObject diag = new org.json.JSONObject(lastSpiderDiagJson);
-                org.json.JSONArray req = diag.optJSONArray("req");
-                if (req != null) {
-                    for (int i = req.length() - 1; i >= 0; i--) {
-                        org.json.JSONObject one = req.optJSONObject(i);
-                        if (one == null) continue;
-                        String u = one.optString("u", "");
-                        if (!u.startsWith("http")) continue;
-                        String lower = u.toLowerCase(java.util.Locale.ROOT);
-                        if (!(lower.contains("voddetail") || lower.contains("/detail")
-                                || lower.contains("vod/detail"))) {
-                            continue;
-                        }
-                        if (!vodId.isEmpty() && u.contains(vodId)) {
-                            seed = u;
-                            break;
-                        }
-                        if (fallback.isEmpty()) fallback = u;
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        if (TextUtils.isEmpty(seed)) seed = fallback;
-        return TextUtils.isEmpty(seed) ? target : seed;
-    }
 
     JSONObject jsonParse(String input, String json) throws JSONException {
         JSONObject jsonPlayData = new JSONObject(json);
@@ -3284,27 +3061,9 @@ public class PlayFragment extends BaseLazyFragment {
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 3_000L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 6_500L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 11_000L);
-                // 订阅 rules 里给这个站配了 script/click 才动手：选择器由订阅作者写死，
-                // 不是我们猜位置。没有规则就什么都不点，交给用户自己点
                 sniffPageGen++;
-                sniffRule = sniffRuleFor(url);
-                applySniffRule();
             }
-            String click = sourceBean.getClickSelector();
             LOG.i("onPageFinished url:" + url);
-
-            if (!click.isEmpty()) {
-                String selector;
-                if (click.contains(";")) {
-                    if (!url.contains(click.split(";")[0])) return;
-                    selector = click.split(";")[1];
-                } else {
-                    selector = click.trim();
-                }
-                String js = "$(\"" + selector + "\").click();";
-                LOG.i("javascript:" + js);
-                mSysWebView.loadUrl("javascript:" + js);
-            }
         }
 
         WebResourceResponse checkIsVideo(String url, HashMap<String, String> headers) {
