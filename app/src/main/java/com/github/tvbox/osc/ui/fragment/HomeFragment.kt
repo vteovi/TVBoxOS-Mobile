@@ -148,10 +148,24 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     override fun init() {
         ControlManager.get().startServer()
         mBinding.nameContainer.setOnClickListener {
-            if (dataInitOk && jarInitOk) {
+            // 只要内存里有源列表就允许切。原来要求 dataInitOk && jarInitOk 都为 true，
+            // 但这两个只是初始化过程中的状态：订阅里有一个源的 jar 下载失败/一直重试，
+            // 标志就停在 false，点数据源名字只会反复弹「数据源未加载」，
+            // 明明还有别的源却一个都换不了 —— 而换源恰恰是这种情况下唯一的办法。
+            if (!configMatchesCurrentSubscription()) {
+                // 新订阅的配置还没解析完，列表里还是旧订阅的源，这时候切了也没意义
+                ToastUtils.showShort("订阅正在加载，稍等再切换")
+                initData()
+                return@setOnClickListener
+            }
+            val sites = ApiConfig.get().sourceBeanList
+            if (sites != null && sites.isNotEmpty()) {
                 showSiteSwitch()
+                if (!dataInitOk || !jarInitOk) {
+                    ToastUtils.showShort("部分数据源还在加载，切过去会自动重新加载")
+                }
             } else {
-                ToastUtils.showShort("数据源未加载，长按刷新或切换订阅")
+                ToastUtils.showShort("源列表为空，长按刷新或去订阅管理切换订阅")
             }
         }
         mBinding.nameContainer.setOnLongClickListener {
@@ -369,32 +383,73 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         }, activity)
     }
 
-    private fun loadJar(){
-        if (!ApiConfig.get().spider.isNullOrEmpty()) {
-            ApiConfig.get().loadJar(
-                onlyConfigChanged,
-                ApiConfig.get().spider,
-                object : LoadConfigCallback {
-                    override fun success() {
-                        jarInitOk = true
-                        mHandler.postDelayed({
-                            if (!onlyConfigChanged) {
-                                queryHistory()
-                            }
-                            initData()
-                        }, 50)
-                    }
+    /**
+     * jar 加载超时兜底。
+     *
+     * <p>jar 下载卡住、或首次 dex 优化特别慢时，{@code jarInitOk} 会一直 false，
+     * 首页就停在「加载中」，点数据源也只弹「数据源未加载」。到点直接跳过，
+     * 让用户至少能看列表、能切到别的源。</p>
+     */
+    private val jarWatchdogTask = Runnable {
+        if (jarInitOk) return@Runnable
+        jarInitOk = true
+        ToastUtils.showShort("订阅源加载超时，先跳过（部分数据源可能不可用）")
+        initData()
+    }
 
-                    override fun retry() {}
-                    override fun error(msg: String) {
-                        jarInitOk = true
-                        mHandler.post {
-                            ToastUtils.showShort("更新订阅失败")
-                            initData()
-                        }
-                    }
-                })
+    private fun scheduleJarWatchdog() {
+        if (jarInitOk) return
+        mHandler.removeCallbacks(jarWatchdogTask)
+        mHandler.postDelayed(jarWatchdogTask, JAR_WATCHDOG_MS)
+    }
+
+    private fun loadJar(){
+        if (ApiConfig.get().spider.isNullOrEmpty()) {
+            // 没有全局 spider 不该停在「等 jar」这一步；走到这里说明状态没同步上，自愈一次
+            if (!jarInitOk) {
+                jarInitOk = true
+                mHandler.post { initData() }
+            }
+            return
         }
+        scheduleJarWatchdog()
+        ApiConfig.get().loadJar(
+            onlyConfigChanged,
+            ApiConfig.get().spider,
+            object : LoadConfigCallback {
+                override fun success() {
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.postDelayed({
+                        if (!onlyConfigChanged) {
+                            queryHistory()
+                        }
+                        initData()
+                    }, 50)
+                }
+
+                override fun retry() {
+                    // 以前这里是空实现：jar 返回「可重试」时 jarInitOk 不会置 true，
+                    // initData 也不会再被调用，首页就永远停在加载中——
+                    // 表现正是用户遇到的「点数据源一直提示数据源未加载，切不了源」。
+                    // 当成「这次没成功」往前走，至少还能看列表、还能换源。
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.post {
+                        ToastUtils.showShort("订阅源加载失败，部分数据源可能不可用")
+                        initData()
+                    }
+                }
+
+                override fun error(msg: String) {
+                    jarInitOk = true
+                    mHandler.removeCallbacks(jarWatchdogTask)
+                    mHandler.post {
+                        ToastUtils.showShort("更新订阅失败")
+                        initData()
+                    }
+                }
+            })
     }
 
     private fun showTipDialog(msg: String) {
@@ -703,6 +758,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     private companion object {
         /** 超过这个时间还是一个分栏都没有，就认为初始化链条断了，自动重载一次 */
         const val BLANK_WATCHDOG_MS = 15_000L
+        /** jar 超过这个时间还没回调（下载卡住/包体大、首次 dex 优化慢），先跳过等 jar 这一步 */
+        const val JAR_WATCHDOG_MS = 20_000L
     }
 
     private fun queryHistory() {
