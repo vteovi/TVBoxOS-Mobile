@@ -1202,6 +1202,8 @@ public class PlayFragment extends BaseLazyFragment {
      */
     private String withSourceSummary(String detail) {
         StringBuilder sb = new StringBuilder();
+        // 第一行永远是「跑的是哪个包」：排查时最常见的乌龙就是设备上还装着旧版
+        sb.append("版本：").append(appVersionLine()).append("\n");
         if (!TextUtils.isEmpty(lastSpiderRaw) && (detail == null || !detail.contains("爬虫返回："))) {
             sb.append(sourceKindText()).append("\n爬虫返回：").append(lastSpiderRaw).append("\n\n");
         }
@@ -1215,6 +1217,19 @@ public class PlayFragment extends BaseLazyFragment {
             sb.append("\n\n地址：").append(addr);
         }
         return sb.toString();
+    }
+
+    /** 当前安装包的 versionName + versionCode，写进弹窗便于确认设备跑的是哪个构建 */
+    private String appVersionLine() {
+        try {
+            android.content.pm.PackageInfo info = mActivity.getPackageManager()
+                    .getPackageInfo(mActivity.getPackageName(), 0);
+            long code = android.os.Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode() : info.versionCode;
+            return (info.versionName == null ? "?" : info.versionName) + "（" + code + "）";
+        } catch (Throwable th) {
+            return "未知";
+        }
     }
 
     /** 这个源是哪一类爬虫：.py（内置 CPython）/ .js / jar（含 csp_ 云爬虫）/ 采集站 */

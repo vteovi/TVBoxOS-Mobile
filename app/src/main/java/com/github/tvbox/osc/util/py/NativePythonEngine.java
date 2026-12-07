@@ -116,11 +116,30 @@ public final class NativePythonEngine {
         }
     }
 
-    /** 运行时版本 + 进程 ABI 一起作为解压戳记，避免 32/64 位进程复用不兼容的 .so。 */
-    static String cacheStamp(String runtimeVersion, String abi) {
+    /**
+     * 运行时版本 + 进程 ABI + <b>应用 versionCode</b> 一起作为解压戳记。
+     *
+     * <p>{@code runtime-version.txt} 是手写常量，改了 {@code android_runner.py} /
+     * {@code site-packages.zip} 却忘了改它，设备上就会一直跑旧运行时（症状：
+     * 新加的诊断/修复毫无反应，弹窗内容和上一版一模一样）。把 versionCode 也纳入戳记后，
+     * 每次升级 APK 都会重新解压一次（约 7MB，一次性），改 Python 侧代码不会再失效。</p>
+     */
+    static String cacheStamp(String runtimeVersion, String abi, long appVersionCode) {
         String ver = runtimeVersion == null ? "" : runtimeVersion.trim();
         String cleanAbi = abi == null ? "" : abi.trim();
-        return ver + ":" + cleanAbi;
+        return ver + ":" + cleanAbi + ":v" + appVersionCode;
+    }
+
+    /** 当前安装包的 versionCode；取不到时返回 0（退化成只按运行时版本判断，不会崩） */
+    private static long appVersionCode(Context ctx) {
+        try {
+            android.content.pm.PackageInfo info =
+                    ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            if (android.os.Build.VERSION.SDK_INT >= 28) return info.getLongVersionCode();
+            return info.versionCode;
+        } catch (Throwable th) {
+            return 0L;
+        }
     }
 
     private static boolean hasDynloadExtensions(File dynloadDir) {
@@ -179,7 +198,7 @@ public final class NativePythonEngine {
             File versionFile = new File(root, ".version");
             String expectedVersion = readAssetText(ctx, ASSET_ROOT + "/runtime-version.txt").trim();
             String abi = chooseDynloadAbi(ctx);
-            String expectedStamp = cacheStamp(expectedVersion, abi);
+            String expectedStamp = cacheStamp(expectedVersion, abi, appVersionCode(ctx));
             String currentStamp = versionFile.isFile() ? readFileText(versionFile).trim() : "";
 
             File stdlibZip = new File(root, "stdlib-pyc.zip");
@@ -190,7 +209,8 @@ public final class NativePythonEngine {
             File cacert = new File(siteDir, "certifi/cacert.pem");
 
             if (needsRuntimeExtract(currentStamp, expectedStamp, stdlibZip, cacert, runnerPy, dynloadDir)) {
-                LOG.i(TAG, "解压 Python 运行时 (" + abi + ", " + expectedVersion + ")");
+                LOG.i(TAG, "解压 Python 运行时 (" + abi + ", " + expectedVersion
+                        + ", 戳记 " + expectedStamp + ")");
                 makeWritableRecursive(root);
                 deleteRecursive(root);
                 root.mkdirs();
