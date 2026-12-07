@@ -22,8 +22,6 @@ public class HawkConfig {
     public static final String HOME_API = "home_api";
     public static final String DEFAULT_PARSE = "parse_default";
     public static final String DEBUG_OPEN = "debug_open";
-    /** 内置 CPython 爬虫插件开关，默认关闭：关掉后 .py 源直接视为不可用，也不解压运行时 */
-    public static final String PY_ENABLED = "py_enabled";
     public static final String IJK_CODEC = "ijk_codec";
     public static final String PLAY_TYPE = "play_type";//0 系统 1 ijk 2 exo 10 MXPlayer
     public static final String PLAY_RENDER = "play_render"; //0 texture 2

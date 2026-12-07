@@ -1120,9 +1120,7 @@ public class PlayFragment extends BaseLazyFragment {
             String api = sb.getApi() == null ? "" : sb.getApi();
             String kind;
             if (com.github.tvbox.osc.util.py.PyLoader.isPython(api)) {
-                kind = com.github.tvbox.osc.util.py.PyLoader.isEnabled()
-                        ? "Python 爬虫（内置 CPython 3.11 执行）"
-                        : "Python 爬虫（已在设置里停用）";
+                kind = "Python 爬虫（内置 CPython 3.11 执行）";
             } else if (api.endsWith(".js") || api.contains(".js?")) {
                 kind = "JS 爬虫";
             } else if (sb.getType() == 3) {

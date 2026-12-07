@@ -4,8 +4,6 @@ import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.SpiderNull;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.util.LOG;
-import com.github.tvbox.osc.util.HawkConfig;
-import com.orhanobut.hawk.Hawk;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,26 +17,6 @@ import java.util.concurrent.ConcurrentHashMap;
 public class PyLoader {
 
     private static final ConcurrentHashMap<String, PySpider> SPIDERS = new ConcurrentHashMap<>();
-
-    /**
-     * Python 爬虫插件是否启用。默认关闭：关掉后 .py 源直接视为不可用，
-     * 运行时也不会被解压/加载（资产仍在 APK 里，只是不用）。
-     */
-    public static boolean isEnabled() {
-        try {
-            return Hawk.get(HawkConfig.PY_ENABLED, false);
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    public static void setEnabled(boolean enabled) {
-        try {
-            Hawk.put(HawkConfig.PY_ENABLED, enabled);
-        } catch (Throwable ignored) {
-        }
-        if (!enabled) load();
-    }
 
     /** 该源是否是 Python 爬虫（.py / .py?xxx），与 js 源区分开。 */
     public static boolean isPython(String api) {
@@ -58,8 +36,6 @@ public class PyLoader {
     }
 
     public Spider getSpider(String key, String api, String ext) {
-        // 插件没启用：当作「这个源不可用」处理，返回空爬虫而不是去启动 CPython
-        if (!isEnabled()) return new SpiderNull();
         PySpider cached = SPIDERS.get(key);
         if (cached != null && cached.matchesApi(api)) return cached;
         synchronized (PyLoader.class) {
@@ -87,7 +63,6 @@ public class PyLoader {
      * 因此这里不依赖 recentKey（并发搜索时会串源）。
      */
     public Object[] proxyInvoke(Map<String, String> params) {
-        if (!isEnabled()) return null;
         return PySpider.proxyFor(params);
     }
 }

@@ -29,7 +29,6 @@ import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.HistoryHelper
 import com.github.tvbox.osc.util.OkGoHelper
 import com.github.tvbox.osc.util.py.NativePythonEngine
-import com.github.tvbox.osc.util.py.PyLoader
 import com.github.tvbox.osc.util.PlayerHelper
 import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.LocalImport
@@ -286,29 +285,11 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             jumpActivity(DeviceSyncActivity::class.java)
         }
 
-        // Python 爬虫是可插拔能力：默认关闭，关着的时候 .py 源直接不可用、
-        // 运行时也不会被解压。需要时在这里打开
-        mBinding.switchPyEnabled.setChecked(PyLoader.isEnabled())
-        mBinding.llPyEnabled.setOnClickListener { v: View? ->
-            FastClickCheckUtil.check(v)
-            val enabled = !PyLoader.isEnabled()
-            PyLoader.setEnabled(enabled)
-            mBinding.switchPyEnabled.setChecked(enabled)
-            refreshPythonStatus()
-            ToastUtils.showShort(
-                if (enabled) "已启用：带 .py 爬虫的源现在可以用了"
-                else "已停用：.py 源将不可用，运行时也会释放"
-            )
-        }
         refreshPythonStatus()
         refreshApiUaStatus()
 
         mBinding.llPython.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
-            if (!PyLoader.isEnabled()) {
-                ToastUtils.showShort("先打开上面的「启用 Python 爬虫」")
-                return@setOnClickListener
-            }
             if (!NativePythonEngine.isAvailable()) {
                 ToastUtils.showShort("当前安装包未内置 Python 运行时")
                 return@setOnClickListener
@@ -754,7 +735,6 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
     /** 设置页显示内置 CPython 运行时的状态（未内置 / 点击初始化 / 已就绪）。 */
     private fun refreshPythonStatus() {
         mBinding.tvPythonStatus.text = when {
-            !PyLoader.isEnabled() -> "已停用"
             !NativePythonEngine.isAvailable() -> "未内置"
             NativePythonEngine.isRuntimeReady() -> "已就绪"
             else -> "点击初始化"
