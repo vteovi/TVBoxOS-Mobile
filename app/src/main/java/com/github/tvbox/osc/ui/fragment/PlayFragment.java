@@ -230,6 +230,9 @@ public class PlayFragment extends BaseLazyFragment {
                     case MSG_SNIFF_COLLECT:
                         runSniffScript(SNIFF_COLLECT_JS, true);
                         break;
+                    case MSG_SNIFF_GIVEUP:
+                        sniffGiveUpTask.run();
+                        break;
                 }
                 return false;
             }
@@ -810,26 +813,112 @@ public class PlayFragment extends BaseLazyFragment {
         mHandler.postDelayed(sniffTimeoutTask, SNIFF_TIMEOUT_MS);
         setTip("这个地址返回的是网页，正在用网页嗅探找真实视频地址…", true, false);
         loadWebView(url);
+        // 关键：WebView 平时是 1x1 的隐形窗口，很多播放器检测不到可视区域就不初始化，
+        // 播放按钮也点不动。嗅探时展开成可见全屏，用户能自己点（OK影视 这类源也要手动点）
+        showSniffWindow();
         LOG.i("地址是网页，改用网页嗅探: " + url);
         return true;
     }
 
-    /** 网页嗅探超时：页面都加载完了也没抓到媒体请求，回到失败提示 */
+    /**
+     * 20 秒还没抓到：不急着判失败。
+     *
+     * <p>这类页面本来就要人点一下播放（OK影视 播同一个源也要手动点），所以先把提示改成
+     * 「请点一下播放按钮」，页面保持可操作，再给 90 秒；用户点下去就能被抓到。</p>
+     */
     private final Runnable sniffTimeoutTask = new Runnable() {
         @Override
         public void run() {
-            if (!isAdded()) return;
+            if (!isAdded() || !sniffActive) return;
+            setTip("还没抓到播放地址：请在页面里点一下播放按钮（按返回键退出）", false, true);
+            if (sniffHintView != null) {
+                sniffHintView.setText("请点一下页面里的播放按钮，抓到地址会自动开始播放 · 按返回键退出");
+            }
+            mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+            mHandler.sendEmptyMessageDelayed(MSG_SNIFF_GIVEUP, SNIFF_GIVEUP_MS);
+        }
+    };
+
+    /** 真的放弃：收起页面，把诊断写进失败弹窗 */
+    private final Runnable sniffGiveUpTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded() || !sniffActive) return;
+            sniffActive = false;
+            hideSniffWindow();
             stopLoadWebView(false);
             setTip("播放失败，点此查看详情", false, true);
-            sniffActive = false;
-            String extra = "\n说明：这个地址返回的是网页，已经用网页嗅探找过，没抓到可播的直链。"
-                    + "\n常见原因：页面要点一下播放/过验证（滑块、Cloudflare），或需要登录 Cookie；"
+            String extra = "\n说明：这个地址返回的是网页，已经打开页面并等待点击播放，仍没抓到可播的直链。"
+                    + "\n常见原因：需要登录/过验证（滑块、Cloudflare），或视频走的是加密播放器；"
                     + "\n可先用「用外部播放器打开」验证地址本身，或换一个源。";
             String diag = "\n" + sniffDiagText();
             showPlaybackErrorDialog((sniffPendingDetail.isEmpty() ? "" : sniffPendingDetail + "\n")
                     + extra.trim() + diag);
         }
     };
+
+    /** 把嗅探用的 WebView 展开成可见全屏，让用户能自己点播放按钮 */
+    private void showSniffWindow() {
+        if (!isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            if (mSysWebView == null) return;
+            ViewGroup.LayoutParams lp = mSysWebView.getLayoutParams();
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            mSysWebView.setLayoutParams(lp);
+            mSysWebView.setBackgroundColor(0xFF000000);
+            mSysWebView.setFocusable(true);
+            mSysWebView.setFocusableInTouchMode(true);
+            mSysWebView.requestFocus();
+            sniffWindowShown = true;
+            showSniffHint("正在网页嗅探：若页面里有播放按钮，请点一下");
+        });
+    }
+
+    /** 收起嗅探页面，恢复成 1x1 的隐形窗口 */
+    private void hideSniffWindow() {
+        if (!isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            sniffWindowShown = false;
+            if (sniffHintView != null) sniffHintView.setVisibility(View.GONE);
+            if (mSysWebView == null) return;
+            ViewGroup.LayoutParams lp = mSysWebView.getLayoutParams();
+            lp.width = 1;
+            lp.height = 1;
+            mSysWebView.setLayoutParams(lp);
+            mSysWebView.setFocusable(false);
+            mSysWebView.setFocusableInTouchMode(false);
+        });
+    }
+
+    /** 顶部提示条：WebView 展开后会盖住播放器自带的提示，得单独给一句话 */
+    private void showSniffHint(String text) {
+        try {
+            float density = getResources().getDisplayMetrics().density;
+            if (sniffHintView == null) {
+                TextView tv = new TextView(mContext);
+                tv.setTextColor(0xFFFFFFFF);
+                tv.setTextSize(14);
+                tv.setGravity(android.view.Gravity.CENTER);
+                tv.setBackgroundColor(0xCC000000);
+                int p = (int) (12 * density);
+                tv.setPadding(p, (int) (8 * density), p, (int) (8 * density));
+                android.widget.FrameLayout.LayoutParams flp =
+                        new android.widget.FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                flp.gravity = android.view.Gravity.TOP;
+                flp.topMargin = (int) (48 * density);
+                requireActivity().addContentView(tv, flp);
+                sniffHintView = tv;
+            }
+            sniffHintView.setText(text);
+            sniffHintView.setVisibility(View.VISIBLE);
+            sniffHintView.bringToFront();
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
 
     /** 在嗅探页面上跑一段脚本；collect=true 时把读到的媒体地址交给播放器 */
     private void runSniffScript(String script, Boolean collect) {
@@ -848,6 +937,8 @@ public class PlayFragment extends BaseLazyFragment {
                         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
                         mHandler.removeMessages(MSG_SNIFF_CLICK);
                         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+                        hideSniffWindow();
                         stopLoadWebView(false);
                         playUrl(u, webHeaderMap);
                         return;
@@ -1591,6 +1682,23 @@ public class PlayFragment extends BaseLazyFragment {
 
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event != null) {
+            // 嗅探页面盖在上面时，返回键先收起它，别直接退出播放页
+            if (sniffWindowShown && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    sniffActive = false;
+                    mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                    mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+                    mHandler.removeMessages(MSG_SNIFF_CLICK);
+                    mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                    hideSniffWindow();
+                    stopLoadWebView(false);
+                    setTip("播放失败，点此查看详情", false, true);
+                    String detail = sniffPendingDetail.isEmpty()
+                            ? "这个地址返回的是网页，没抓到可播的直链" : sniffPendingDetail;
+                    showPlaybackErrorDialog(detail + "\n" + sniffDiagText());
+                }
+                return true;
+            }
             if (mController.onKeyEvent(event)) {
                 return true;
             }
@@ -1697,6 +1805,9 @@ public class PlayFragment extends BaseLazyFragment {
     private static final int MSG_SNIFF_CLICK = 102;
     /** 从页面里读 video 当前地址（很多播放器把真实源挂在 video 上） */
     private static final int MSG_SNIFF_COLLECT = 103;
+    /** 20 秒没抓到只是提示用户手动点；再给这么久还没抓到才真的放弃 */
+    private static final int MSG_SNIFF_GIVEUP = 104;
+    private static final long SNIFF_GIVEUP_MS = 90_000L;
     /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
     private static final long SNIFF_TIMEOUT_MS = 20_000L;
     /** 已经为哪个地址做过网页嗅探：同一地址只嗅一次，避免失败后反复加载页面 */
@@ -1706,6 +1817,10 @@ public class PlayFragment extends BaseLazyFragment {
     /** 嗅探是否在进行：拦截统计、诊断、自动取源都只在这个期间做 */
     private boolean sniffActive = false;
     private boolean sniffPageLoaded = false;
+    /** 嗅探页面是否已展开成可见窗口（用户可以自己点播放按钮） */
+    private boolean sniffWindowShown = false;
+    /** 展开时贴在顶部的提示条，告诉用户「可以点播放」 */
+    private TextView sniffHintView;
     /** 页面级错误（域名解析失败/证书/HTTP 4xx-5xx），比「没抓到媒体」更能说明问题 */
     private String sniffPageError = "";
     private int sniffInterceptCount = 0;
@@ -1729,12 +1844,19 @@ public class PlayFragment extends BaseLazyFragment {
 
     /** 页面要点一下才开始加载视频：替用户点一次（常见播放按钮的 class/id） */
     private static final String SNIFF_CLICK_JS =
-            "(function(){var sel=['.vjs-big-play-button','.play-button','.btn-play','.big-play','#play',"
-            + "'button[aria-label*=\"lay\"]','[class*=\"play-btn\"]'];"
-            + "for(var i=0;i<sel.length;i++){var b=document.querySelector(sel[i]);"
-            + "if(b){try{b.click();return sel[i];}catch(e){}}}"
-            + "var v=document.querySelector('video');if(v){try{v.play();return 'video.play';}catch(e){}}"
-            + "return '';})()";
+            "(function(){var done=[];var evts=['mousedown','mouseup','click'];"
+            + "var sel=['.vjs-big-play-button','.play-button','.btn-play','.big-play','.play-btn',"
+            + "'#play','#player-play','[class*=\"play-btn\"]','[class*=\"playbtn\"]',"
+            + "'[class*=\"play-icon\"]','[class*=\"big-play\"]','[aria-label*=\"lay\"]',"
+            + "'[title*=\"lay\"]','.video-js','video'];"
+            + "for(var i=0;i<sel.length;i++){var list=document.querySelectorAll(sel[i]);"
+            + "for(var j=0;j<list.length;j++){var b=list[j];"
+            + "try{for(var k=0;k<evts.length;k++){b.dispatchEvent(new MouseEvent(evts[k],"
+            + "{bubbles:true,cancelable:true,view:window}));}done.push(sel[i]);}catch(e){}}"
+            + "if(done.length>0)break;}"
+            + "var v=document.querySelector('video');if(v){try{v.muted=true;v.play();"
+            + "done.push('video.play');}catch(e){}}"
+            + "return done;})()";
     /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
@@ -1975,6 +2097,7 @@ public class PlayFragment extends BaseLazyFragment {
         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
         mHandler.removeMessages(MSG_SNIFF_CLICK);
         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
         sniffActive = false;
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("json_jx");
@@ -2627,13 +2750,20 @@ public class PlayFragment extends BaseLazyFragment {
             super.onPageFinished(view, url);
             // 嗅探期间：页面加载完不代表视频开始加载，先替用户点一下播放按钮，
             // 再读几次 video 的当前地址（hls.js/jwplayer 会把真实源挂在它上面）
-            if (sniffActive && !sniffPageLoaded) {
+            if (sniffActive) {
+                // 读地址每次都做：点播放后页面可能整页跳转/换 iframe，新页面的 video 得重新读
+                boolean firstLoad = !sniffPageLoaded;
                 sniffPageLoaded = true;
-                mHandler.removeMessages(MSG_SNIFF_CLICK);
                 mHandler.removeMessages(MSG_SNIFF_COLLECT);
-                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 1_500L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 3_000L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 6_500L);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 11_000L);
+                // 点播放只在第一次加载时做，避免每次页面变化都乱点
+                if (firstLoad) {
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 1_500L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 4_500L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 9_000L);
+                }
             }
             String click = sourceBean.getClickSelector();
             LOG.i("onPageFinished url:" + url);
@@ -2689,7 +2819,9 @@ public class PlayFragment extends BaseLazyFragment {
                         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
                         mHandler.removeMessages(MSG_SNIFF_CLICK);
                         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
                         sniffActive = false;
+                        hideSniffWindow();
                         String cookie = CookieManager.getInstance().getCookie(url);
                         if (!TextUtils.isEmpty(cookie))
                             headers.put("Cookie", " " + cookie);//携带cookie
