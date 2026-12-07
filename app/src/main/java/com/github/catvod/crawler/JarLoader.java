@@ -17,6 +17,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -253,6 +254,12 @@ public class JarLoader {
 
     /**
      * 从 jar/zip(或裸 dex) 中读出所有 classes*.dex, 转成直接内存 ByteBuffer。
+     *
+     * <p>内存是这条路的硬约束：Android 14 起必须用 InMemoryDexClassLoader，dex 只能整个放在
+     * 直接内存里。原来「ByteArrayOutputStream 读成 byte[] → 再 allocateDirect 复制一份」的写法，
+     * 30MB 的 dex 峰值要 90MB 左右（扩容时旧数组和新数组还同时在堆上），
+     * 堆只剩几十 MB 的机型会直接 {@code OutOfMemoryError: Failed to allocate ...}。
+     * 现在裸 dex 用文件映射、zip 里的 dex 按 entry 大小一次分配、边读边写，峰值只留一份。</p>
      */
     private static ByteBuffer[] readDexBuffers(String jarPath) throws Throwable {
         File file = new File(jarPath);
@@ -260,9 +267,9 @@ public class JarLoader {
         FileInputStream fis = new FileInputStream(file);
         int n = fis.read(head);
         fis.close();
-        // 裸 dex 文件, 魔数为 "dex\n"
+        // 裸 dex 文件, 魔数为 "dex\n": 直接映射, 既不占 Java 堆也不复制
         if (n == 4 && head[0] == 'd' && head[1] == 'e' && head[2] == 'x' && head[3] == '\n') {
-            return new ByteBuffer[]{toDirectBuffer(readAll(file))};
+            return new ByteBuffer[]{mapReadOnly(file)};
         }
         ZipFile zip = new ZipFile(file);
         try {
@@ -281,12 +288,54 @@ public class JarLoader {
             }
             ByteBuffer[] buffers = new ByteBuffer[names.size()];
             for (int i = 0; i < names.size(); i++) {
-                buffers[i] = toDirectBuffer(readAll(zip.getInputStream(zip.getEntry(names.get(i)))));
+                ZipEntry entry = zip.getEntry(names.get(i));
+                buffers[i] = readEntryToDirect(zip.getInputStream(entry), entry.getSize());
             }
             return buffers;
         } finally {
             zip.close();
         }
+    }
+
+    /** 裸 dex：文件映射成只读 ByteBuffer，零拷贝 */
+    private static ByteBuffer mapReadOnly(File file) throws Throwable {
+        FileInputStream in = new FileInputStream(file);
+        try {
+            FileChannel channel = in.getChannel();
+            return channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size());
+        } finally {
+            in.close();
+        }
+    }
+
+    /**
+     * 把一个 zip entry 直接读进 direct ByteBuffer。
+     *
+     * <p>按 entry 的 uncompressed size 一次分配好再流式写入，避免可增长缓冲的反复扩容
+     * 和「byte[] + direct」两份同时存在。size 未知（少数 zip 不写该字段）时退回老办法。</p>
+     */
+    private static ByteBuffer readEntryToDirect(InputStream is, long size) throws Throwable {
+        if (size <= 0 || size > Integer.MAX_VALUE) {
+            return toDirectBuffer(readAll(is));
+        }
+        ByteBuffer buffer = ByteBuffer.allocateDirect((int) size);
+        byte[] chunk = new byte[64 * 1024];
+        try {
+            int total = 0;
+            int len;
+            while (total < size && (len = is.read(chunk)) > 0) {
+                if (total + len > size) len = (int) (size - total);
+                buffer.put(chunk, 0, len);
+                total += len;
+            }
+        } finally {
+            try {
+                is.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        buffer.flip();
+        return buffer;
     }
 
     private static ByteBuffer toDirectBuffer(byte[] bytes) {
