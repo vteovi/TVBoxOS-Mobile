@@ -317,24 +317,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
 
         mBinding.llApiUa.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
-            XPopup.Builder(this@SettingActivity)
-                .isDarkTheme(Utils.isDarkTheme())
-                .asInputConfirm(
-                    "接口 User-Agent",
-                    "留空则使用默认 okhttp/3.15；改完重新加载订阅生效",
-                    Hawk.get(HawkConfig.API_UA, ""),
-                    "okhttp/3.15",
-                    { text ->
-                        val ua = (text ?: "").trim()
-                        Hawk.put(HawkConfig.API_UA, ua)
-                        refreshApiUaStatus()
-                        ToastUtils.showShort(
-                            if (ua.isEmpty()) "已恢复默认 UA" else "已保存，重新加载订阅后生效"
-                        )
-                    },
-                    null,
-                    R.layout.dialog_input
-                ).show()
+            showUaPicker()
         }
 
         mBinding.llDns.setOnClickListener { v: View? ->
@@ -677,10 +660,74 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         }
     }
 
+    /** 内置 UA 预设：都是各家客户端真实发出的串，源站白名单多半就比这几个 */
+    private val uaPresetLabels = arrayOf(
+        "okhttp/3.15（TVBox · 影视TV）",
+        "okhttp/3.12.13（OK影视 3.x）",
+        "okhttp/5.5.1（FongMi 当前）",
+        "okhttp（只匹配前缀）",
+        "Chrome 151 桌面版"
+    )
+
+    private val uaPresetValues = arrayOf(
+        "okhttp/3.15",
+        "okhttp/3.12.13",
+        "okhttp/5.5.1",
+        "okhttp",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
+    )
+
+    /** 先让用户从内置 UA 里挑，最后一项才是自己手输。 */
+    private fun showUaPicker() {
+        val current = Hawk.get(HawkConfig.API_UA, "") ?: ""
+        val labels = ArrayList(uaPresetLabels.toList())
+        labels.add("自定义输入…")
+        val currentIndex = uaPresetValues.indexOf(current).let { if (it < 0) 0 else it }
+        val dialog = SelectDialog<String>(this)
+        dialog.setTip("接口 User-Agent")
+        dialog.setAdapter(object : SelectDialogInterface<String?> {
+            override fun click(value: String?, pos: Int) {
+                dialog.dismiss()
+                if (pos >= uaPresetValues.size) showUaInputDialog()
+                else applyApiUa(uaPresetValues[pos])
+            }
+
+            override fun getDisplay(name: String?): String = name ?: ""
+        }, SelectDialogAdapter.stringDiff, labels, currentIndex)
+        dialog.show()
+    }
+
+    /** 自由输入任意 UA，留空即恢复默认。 */
+    private fun showUaInputDialog() {
+        XPopup.Builder(this@SettingActivity)
+            .isDarkTheme(Utils.isDarkTheme())
+            .asInputConfirm(
+                "自定义 User-Agent",
+                "留空恢复默认（okhttp/3.15）；改动后需重新加载订阅",
+                Hawk.get(HawkConfig.API_UA, ""),
+                "okhttp/3.15",
+                { text ->
+                    applyApiUa((text ?: "").trim())
+                },
+                null,
+                R.layout.dialog_input
+            ).show()
+    }
+
+    private fun applyApiUa(ua: String) {
+        Hawk.put(HawkConfig.API_UA, ua)
+        refreshApiUaStatus()
+        ToastUtils.showShort(if (ua.isEmpty()) "已恢复默认 UA" else "已切换为 $ua，重新加载订阅后生效")
+    }
+
     /** 设置页显示自定义接口 UA（空 = 默认 okhttp/3.15）。 */
     private fun refreshApiUaStatus() {
-        val ua = Hawk.get(HawkConfig.API_UA, "")
-        mBinding.tvApiUa.text = shortSourceName(ua, "默认")
+        val ua = Hawk.get(HawkConfig.API_UA, "") ?: ""
+        mBinding.tvApiUa.text = when {
+            ua.isEmpty() -> "默认"
+            ua.startsWith("Mozilla/") -> "Chrome"
+            else -> shortSourceName(ua, "默认")
+        }
     }
 
     /** 设置页显示内置 CPython 运行时的状态（未内置 / 点击初始化 / 已就绪）。 */
