@@ -81,7 +81,28 @@ public class ApiConfig {
     /** 内置 CPython 3.11 执行的 .py 爬虫源（与 jar / js 并列的第三种） */
     private com.github.tvbox.osc.util.py.PyLoader pyLoader = new com.github.tvbox.osc.util.py.PyLoader();
 
-    private String userAgent = "okhttp/3.15";
+    /** 接口请求的默认 UA（原版 TVBox 用的就是它） */
+    public static final String DEFAULT_API_UA = "okhttp/3.15";
+
+    /**
+     * 接口/配置/爬虫程序下载用的 UA，设置页可自定义，空则用 {@link #DEFAULT_API_UA}。
+     *
+     * 有些源站按 UA 做客户端白名单（只给自家 APP 或 OK影视 / fongmi 这类放行），
+     * 换成被放行的 UA 通常就能取到数据；但按 sign / 包名校验的源改 UA 也无效。
+     * 每次请求现读 Hawk，改完设置立刻生效（已下载的订阅配置缓存仍是旧的）。
+     */
+    public static String apiUserAgent() {
+        try {
+            String ua = Hawk.get(HawkConfig.API_UA, "");
+            if (ua != null) {
+                ua = ua.trim();
+                if (ua.length() > 0) return ua;
+            }
+        } catch (Throwable ignored) {
+            // Hawk 未初始化时按默认值走
+        }
+        return DEFAULT_API_UA;
+    }
 
     private String requestAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9";
 
@@ -227,7 +248,7 @@ public class ApiConfig {
         OkGo.<String>get(configUrl)
                 // 检测要能及时止损: 默认超时下, 几个挂掉的地址就能把整轮检测拖上几分钟
                 .client(com.github.catvod.net.OkHttp.client(8000))
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
@@ -422,7 +443,7 @@ public class ApiConfig {
         final String configKey = resolved[1];
         final String apiUrlFinal = apiUrl;
         OkGo.<String>get(configUrl)
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
@@ -505,7 +526,7 @@ public class ApiConfig {
             notifyPrefetchProgress(callback, "正在下载爬虫程序…");
             final File tmp = new File(jar.getAbsolutePath() + ".prefetch.tmp");
             OkGo.<File>get(jarUrl)
-                    .headers("User-Agent", userAgent)
+                    .headers("User-Agent", apiUserAgent())
                     .headers("Accept", requestAccept)
                     .execute(new AbsCallback<File>() {
                         @Override
@@ -655,7 +676,7 @@ public class ApiConfig {
         String configUrl = resolved[0];
         String configKey = resolved[1];
         OkGo.<String>get(configUrl)
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
@@ -945,7 +966,7 @@ public class ApiConfig {
         final String jarUrlLog = jarUrl;
         final boolean jarInImg = isJarInImg;
         OkGo.<File>get(jarUrl)
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<File>() {
 

@@ -314,6 +314,28 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             }.start()
         }
 
+        mBinding.llApiUa.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            XPopup.Builder(this@SettingActivity)
+                .isDarkTheme(Utils.isDarkTheme())
+                .asInputConfirm(
+                    "接口 User-Agent",
+                    "留空则使用默认 okhttp/3.15；改完重新加载订阅生效",
+                    Hawk.get(HawkConfig.API_UA, ""),
+                    "okhttp/3.15",
+                    { text ->
+                        val ua = (text ?: "").trim()
+                        Hawk.put(HawkConfig.API_UA, ua)
+                        refreshApiUaStatus()
+                        ToastUtils.showShort(
+                            if (ua.isEmpty()) "已恢复默认 UA" else "已保存，重新加载订阅后生效"
+                        )
+                    },
+                    null,
+                    R.layout.dialog_input
+                ).show()
+        }
+
         mBinding.llDns.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
             val dohUrl = Hawk.get(HawkConfig.DOH_URL, 0)
@@ -652,6 +674,12 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         } else {
             super.onBackPressed()
         }
+    }
+
+    /** 设置页显示自定义接口 UA（空 = 默认 okhttp/3.15）。 */
+    private fun refreshApiUaStatus() {
+        val ua = Hawk.get(HawkConfig.API_UA, "")
+        mBinding.tvApiUa.text = shortSourceName(ua, "默认")
     }
 
     /** 设置页显示内置 CPython 运行时的状态（未内置 / 点击初始化 / 已就绪）。 */

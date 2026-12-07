@@ -26,6 +26,8 @@ public class HawkConfig {
     public static final String PLAY_SCALE = "play_scale"; //0 texture 2
     public static final String PLAY_TIME_STEP = "play_time_step"; //0 texture 2
     public static final String DOH_URL = "doh_url";
+    /** 接口请求用的 User-Agent，空 = 默认 okhttp/3.15（部分源站按 UA 白名单放行） */
+    public static final String API_UA = "api_ua";
     /**
      * 0 豆瓣热播 1 数据源推荐 2 关闭主页
      */
