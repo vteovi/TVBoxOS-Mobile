@@ -286,6 +286,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         }
 
         refreshPythonStatus()
+        refreshApiUaStatus()
 
         mBinding.llPython.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
