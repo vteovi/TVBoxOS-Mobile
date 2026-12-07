@@ -220,6 +220,9 @@ public class PlayFragment extends BaseLazyFragment {
                         stopParse();
                         errorWithRetry("嗅探错误", false);
                         break;
+                    case MSG_SNIFF_TIMEOUT:
+                        sniffTimeoutTask.run();
+                        break;
                 }
                 return false;
             }
@@ -737,14 +740,79 @@ public class PlayFragment extends BaseLazyFragment {
         final HashMap<String, String> headers = mCurrentHeaders;
         setTip("正在检查这个地址返回了什么…", true, true);
         new Thread(() -> {
-            final String probe = MediaProbe.describe(url, headers);
+            final MediaProbe.Result probe = MediaProbe.probe(url, headers);
             if (!isAdded()) return;
             requireActivity().runOnUiThread(() -> {
                 addressProbing = false;
+                final String full = detail + "\n" + probe.text;
+                // 地址返回的是网页：Exo 报 3002、IJK 报 -10000 都是必然的，
+                // 换内核永远不会有用，直接开网页嗅探去页面里取真实直链
+                if (probe.webPage && startWebSniff(url, full)) return;
                 setTip("播放失败，点此查看详情", false, true);
-                showPlaybackErrorDialog(detail + "\n" + probe);
+                showPlaybackErrorDialog(full);
             });
         }, "play-address-probe").start();
+    }
+
+    /**
+     * 用 WebView 打开这个网页，嗅探它真正发出的视频请求。
+     *
+     * <p>爬虫把「网页播放页」当成播放地址返回时，探测结果一定是 text/html。两个内核拿到的
+     * 都是一份 HTML，所以 Exo 3002、IJK -10000 都只是同一件事的两种说法。OK影视 能播，
+     * 是因为它遇到这种地址会开 WebView 嗅探，从页面里抓出 m3u8/mp4 直链。这里补上同一条路。</p>
+     *
+     * <p>页面自带 Referer/UA/Cookie 时沿用它们（{@code checkIsVideo} 会把嗅探到的请求头一起
+     * 交给播放器），很多视频托管站缺 Referer 就回 403。</p>
+     *
+     * @param pendingDetail 嗅探前的失败详情，嗅探也没成功时拼进弹窗
+     * @return false 表示这个地址已经嗅探过（或不可嗅探），调用方继续走原来的失败提示
+     */
+    private boolean startWebSniff(String url, String pendingDetail) {
+        if (TextUtils.isEmpty(url) || !MediaProbe.canProbe(url)) return false;
+        if (url.equals(sniffedUrl)) return false;
+        sniffedUrl = url;
+        sniffPendingDetail = pendingDetail == null ? "" : pendingDetail;
+        // 嗅探要真的加载页面（HTML+JS），播放器那套 UA（okhttp/x）会被网页直接回绝；
+        // 源站没在 playerContent 里给 webview 专用 UA 时，用桌面浏览器 UA 更接近 OK影视 的行为
+        if (TextUtils.isEmpty(webUserAgent)) {
+            webUserAgent = com.github.tvbox.osc.util.parser.Utils.UaWinChrome;
+        }
+        webUrl = url;
+        initParseLoadFound();
+        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+        mHandler.postDelayed(sniffTimeoutTask, SNIFF_TIMEOUT_MS);
+        setTip("这个地址返回的是网页，正在用网页嗅探找真实视频地址…", true, false);
+        loadWebView(url);
+        LOG.i("地址是网页，改用网页嗅探: " + url);
+        return true;
+    }
+
+    /** 网页嗅探超时：页面都加载完了也没抓到媒体请求，回到失败提示 */
+    private final Runnable sniffTimeoutTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded()) return;
+            stopLoadWebView(false);
+            setTip("播放失败，点此查看详情", false, true);
+            String extra = "\n说明：这个地址返回的是网页，已经用网页嗅探找过，没抓到可播的直链。"
+                    + "\n常见原因：页面要点一下播放/过验证（滑块、Cloudflare），或需要登录 Cookie；"
+                    + "\n可先用「用外部播放器打开」验证地址本身，或换一个源。";
+            showPlaybackErrorDialog(sniffPendingDetail.isEmpty() ? extra.trim() : sniffPendingDetail + extra);
+        }
+    };
+
+    /** 粗判：地址以网页后缀结尾，基本不可能是媒体文件，不必先让播放器白试一遍 */
+    private static boolean looksLikeWebPageUrl(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        String path = url;
+        int q = path.indexOf('?');
+        if (q > 0) path = path.substring(0, q);
+        int hash = path.indexOf('#');
+        if (hash > 0) path = path.substring(0, hash);
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".shtml")
+                || lower.endsWith(".php") || lower.endsWith(".asp") || lower.endsWith(".aspx")
+                || lower.endsWith(".jsp");
     }
 
     /** 只有「解析不出内容」这一类才值得探测；网络错误、403 之类已经写在错误里了 */
@@ -1352,7 +1420,11 @@ public class PlayFragment extends BaseLazyFragment {
                         initParse(flag, userJxList, playUrl, url);
                     } else {
                         mController.showParse(false);
-                        playUrl(playUrl + url, headers);
+                        String target = playUrl + url;
+                        // 地址本身就是网页（.html/.php…）时别交给播放器：只会换来
+                        // Exo 3002 + IJK -10000，白等十几秒，直接开嗅探
+                        if (looksLikeWebPageUrl(target) && startWebSniff(target, "")) return;
+                        playUrl(target, headers);
                     }
                 } catch (Throwable th) {
                     LogUtils.e(th.toString());
@@ -1518,6 +1590,14 @@ public class PlayFragment extends BaseLazyFragment {
     private String ijkFallbackUrl = null;
     /** 正在探测地址返回内容，避免连续错误回调叠出多个探测线程 */
     private boolean addressProbing = false;
+    /** 网页嗅探超时消息（100 已被原来的嗅探错误占用） */
+    private static final int MSG_SNIFF_TIMEOUT = 101;
+    /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
+    private static final long SNIFF_TIMEOUT_MS = 20_000L;
+    /** 已经为哪个地址做过网页嗅探：同一地址只嗅一次，避免失败后反复加载页面 */
+    private String sniffedUrl = null;
+    /** 嗅探前的失败详情，嗅探也没成功时拼进弹窗 */
+    private String sniffPendingDetail = "";
     /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
@@ -1634,6 +1714,9 @@ public class PlayFragment extends BaseLazyFragment {
 
         stopParse();
         initParseLoadFound();
+        // 换一集/重播：地址变了，允许对新地址重新嗅探一次
+        sniffedUrl = null;
+        sniffPendingDetail = "";
         if (mVideoView != null) mVideoView.release();
         String subtitleCacheKey = mVodInfo.sourceKey + "-" + mVodInfo.id + "-" + mVodInfo.playFlag + "-" + mVodInfo.playIndex + "-" + vs.name + "-subt";
         String progressKey = mVodInfo.sourceKey + mVodInfo.id + mVodInfo.playFlag + mVodInfo.playIndex + vs.name;
@@ -1752,6 +1835,7 @@ public class PlayFragment extends BaseLazyFragment {
 
     void stopParse() {
         mHandler.removeMessages(100);
+        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("json_jx");
         try {
@@ -2402,6 +2486,8 @@ public class PlayFragment extends BaseLazyFragment {
                     if (loadFoundCount.incrementAndGet() == 1) {
                         url = loadFoundVideoUrls.poll();
                         mHandler.removeMessages(100);
+                        // 嗅探成功：撤掉超时，否则 20 秒后会把已经开始的播放打断
+                        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
                         String cookie = CookieManager.getInstance().getCookie(url);
                         if (!TextUtils.isEmpty(cookie))
                             headers.put("Cookie", " " + cookie);//携带cookie

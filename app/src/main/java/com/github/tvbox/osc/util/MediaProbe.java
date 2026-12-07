@@ -25,7 +25,27 @@ public final class MediaProbe {
 
     private static final int MAX_BYTES = 512;
 
+    /** 判定为「网页」的结论。播放器看到这个结论就不再换内核，改走网页嗅探 */
+    public static final String VERDICT_WEB_PAGE =
+            "返回的是网页，不是视频文件（这个地址本身是个网页播放页，或源站回了错误页/验证页）";
+
     private MediaProbe() {
+    }
+
+    /** 探测结果：{@link #text} 给人看，{@link #webPage} 给播放器决定要不要走网页嗅探 */
+    public static final class Result {
+        public final int httpCode;
+        public final String contentType;
+        /** true = 这个地址返回的是 HTML/XML，交给播放内核永远放不出来 */
+        public final boolean webPage;
+        public final String text;
+
+        Result(int httpCode, String contentType, boolean webPage, String text) {
+            this.httpCode = httpCode;
+            this.contentType = contentType;
+            this.webPage = webPage;
+            this.text = text;
+        }
     }
 
     public static boolean canProbe(String url) {
@@ -36,7 +56,14 @@ public final class MediaProbe {
      * 抓取地址开头的内容并给出一句判断。必须在子线程调用。
      */
     public static String describe(String url, Map<String, String> headers) {
-        if (!canProbe(url)) return "地址探测：不是 http(s) 地址，跳过";
+        return probe(url, headers).text;
+    }
+
+    /**
+     * 抓取地址开头的内容，并给出结构化结论。必须在子线程调用。
+     */
+    public static Result probe(String url, Map<String, String> headers) {
+        if (!canProbe(url)) return new Result(-1, "", false, "地址探测：不是 http(s) 地址，跳过");
         // 本地代理返回的是解析页/聚合页，不是视频，探测结果要单独说明
         boolean localProxy = url.contains("/proxy?go=") || url.contains("/proxy?do=");
         OkHttpClient client = OkGoHelper.getDefaultClient().newBuilder()
@@ -83,10 +110,12 @@ public final class MediaProbe {
                 sb.append("\n说明：这是 App 自己的代理地址（/proxy?go=...），它返回的是解析页，")
                         .append("换播放内核没有用，需要走网页嗅探/解析取直链");
             }
-            return sb.toString();
+            // 本地代理页由 App 自己生成，再拿去嗅探只会打转，不算「该嗅探的网页」
+            boolean webPage = VERDICT_WEB_PAGE.equals(verdict) && !localProxy;
+            return new Result(code, contentType, webPage, sb.toString());
         } catch (Throwable th) {
             String msg = th.getMessage() == null ? th.getClass().getSimpleName() : th.getMessage();
-            return "地址探测：请求失败（" + msg + "）";
+            return new Result(-1, "", false, "地址探测：请求失败（" + msg + "）");
         } finally {
             if (response != null) {
                 try {
@@ -133,7 +162,7 @@ public final class MediaProbe {
         }
         if (text.contains("<!doctype") || text.contains("<html") || text.contains("<head")
                 || text.contains("<body") || text.contains("<?xml")) {
-            return "返回的是网页，不是视频（多半被源站拦了：UA/Referer 不对，或链接已过期）";
+            return VERDICT_WEB_PAGE;
         }
         if (text.startsWith("{") || text.startsWith("[")) {
             return "返回的是 JSON 文本，不是视频（接口报错或链接已过期）";
