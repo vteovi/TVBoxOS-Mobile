@@ -45,6 +45,7 @@ import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.DiffUtil;
 
 import com.github.tvbox.osc.util.MediaProbe;
+import com.github.tvbox.osc.util.PageSniffer;
 import com.github.tvbox.osc.util.SniffRule;
 import com.github.tvbox.osc.util.SniffRules;
 import com.github.tvbox.osc.util.Utils;
@@ -231,6 +232,22 @@ public class PlayFragment extends BaseLazyFragment {
                         break;
                     case MSG_SNIFF_COLLECT:
                         runSniffScript(SNIFF_COLLECT_JS, true);
+                        break;
+                    case MSG_SUPERPARSE_WEB:
+                        // json 解析器在 8 秒内都没出结果，才打开 web 解析器聚合页兜底。
+                        // 以前是「立刻打开聚合页 + 并行 json」，用户第一眼看到的就是聚合页
+                        // （里面全是各解析站的页面，多数满屏广告），误以为是我们的播放页坏了
+                        if (isAdded() && mActivity != null && !mActivity.isFinishing()
+                                && msg.obj instanceof String) {
+                            String page = (String) msg.obj;
+                            if (!TextUtils.isEmpty(page)) {
+                                stopLoadWebView(false);
+                                setTip("解析器都没出结果，正在用网页兜底", true, false);
+                                mHandler.removeMessages(100);
+                                mHandler.sendEmptyMessageDelayed(100, 20 * 1000);
+                                loadWebView(page);
+                            }
+                        }
                         break;
                     case MSG_SNIFF_GIVEUP:
                         sniffGiveUpTask.run();
@@ -759,7 +776,16 @@ public class PlayFragment extends BaseLazyFragment {
                 final String full = detail + "\n" + probe.text;
                 // 地址返回的是网页：Exo 报 3002、IJK 报 -10000 都是必然的，
                 // 换内核永远不会有用，直接开网页嗅探去页面里取真实直链
-                if (probe.webPage && startWebSniff(url, full)) return;
+                if (probe.webPage) {
+                    webUrl = url;
+                    if (pageSourceSniff(() -> {
+                        if (!startWebSniff(url, full)) {
+                            setTip("播放失败，点此查看详情", false, true);
+                            showPlaybackErrorDialog(full);
+                        }
+                    })) return;
+                    if (startWebSniff(url, full)) return;
+                }
                 setTip("播放失败，点此查看详情", false, true);
                 showPlaybackErrorDialog(full);
             });
@@ -1499,6 +1525,8 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void playUrl(String url, HashMap<String, String> headers) {
+        // 已经有地址可播了：把「8 秒后开网页兜底」取消掉，否则刚播起来又会被聚合页顶掉
+        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
         mCurrentUrl = url;
         mCurrentHeaders = headers;
         // 换地址就是新的播放尝试，清掉上一次的错误快照
@@ -1846,10 +1874,18 @@ public class PlayFragment extends BaseLazyFragment {
                         initParse(flag, userJxList, playUrl, url);
                     } else {
                         mController.showParse(false);
-                        String target = playUrl + url;
+                        final String target = playUrl + url;
                         // 地址本身就是网页（.html/.php…）时别交给播放器：只会换来
-                        // Exo 3002 + IJK -10000，白等十几秒，直接开嗅探
-                        if (looksLikeWebPageUrl(target) && startWebSniff(target, "")) return;
+                        // Exo 3002 + IJK -10000，白等十几秒。先扫页面源码（不开网页、
+                        // 不弹广告），扫不到直链再开网页嗅探
+                        if (looksLikeWebPageUrl(target)) {
+                            webUrl = target;
+                            final HashMap<String, String> targetHeaders = headers;
+                            if (pageSourceSniff(() -> {
+                                if (!startWebSniff(target, "")) playUrl(target, targetHeaders);
+                            })) return;
+                            if (startWebSniff(target, "")) return;
+                        }
                         playUrl(target, headers);
                     }
                 } catch (Throwable th) {
@@ -2041,6 +2077,9 @@ public class PlayFragment extends BaseLazyFragment {
     private static final long SNIFF_GIVEUP_MS = 90_000L;
     /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
     private static final long SNIFF_TIMEOUT_MS = 20_000L;
+    /** 超级解析里「打开 web 解析器聚合页」的延迟：先让 json 解析器跑，出结果就完全不用开网页 */
+    private static final int MSG_SUPERPARSE_WEB = 106;
+    private static final long SUPERPARSE_WEB_DELAY_MS = 8_000L;
     /** 已经为哪个地址做过网页嗅探：同一地址只嗅一次，避免失败后反复加载页面 */
     private String sniffedUrl = null;
     /** 嗅探前的失败详情，嗅探也没成功时拼进弹窗 */
@@ -2258,16 +2297,12 @@ public class PlayFragment extends BaseLazyFragment {
         ParseBean parseBean = null;
         mController.showParse(useParse);
         if (useParse) {
-            parseBean = ApiConfig.get().getDefaultParse();
-            if (parseBean == null) {
-                // 订阅里一个解析接口都没有（parseBeanList 为空，超级解析也不会挂上）：
-                // 原来直接把 null 交给 doParse，NPE 被外层 try/catch 吞掉，用户看到的是
-                // 「点了播放没反应」。这里退回网页嗅探，至少能自己从页面里把直链抓出来。
-                parseBean = new ParseBean();
-                parseBean.setType(0);
-                parseBean.setUrl(webUrl == null ? "" : webUrl);
-                LOG.i("订阅里没有解析接口，改用网页嗅探: " + webUrl);
-            }
+            // 先直接抓播放页源码找直链：不开网页、不用第三方解析接口。
+            // 很多站的播放页 HTML 里就写着 m3u8（var url= / <source src= / jwplayer 的 file），
+            // 一个 GET 就能拿到；拿不到再走解析器，最后才轮到 WebView 嗅探。
+            if (pageSourceSniff(this::startDefaultParse)) return;
+            startDefaultParse();
+            return;
         } else {
             if (playUrl.startsWith("json:")) {
                 parseBean = new ParseBean();
@@ -2289,6 +2324,68 @@ public class PlayFragment extends BaseLazyFragment {
             }
         }
         doParse(parseBean);
+    }
+
+    /** 已经试过「页面源码取流」的地址：同一地址只试一次，避免重试时来回打转 */
+    private String pageSniffUrl;
+
+    /**
+     * 按订阅配置的默认解析器取流。
+     *
+     * <p>一个解析器都没有时，<b>不能</b>把播放页地址当「解析接口地址」塞进去：
+     * {@code doParse} 的 type 0 分支会做 {@code pb.getUrl() + webUrl} 拼接，
+     * 塞进去就变成「页面地址 + 页面地址」，加载出来的是站点的错误页/广告页，
+     * 用户看到的就是「打开了网页但不是播放页」。type 0 的 url 本来就该留空。</p>
+     */
+    private void startDefaultParse() {
+        ParseBean parseBean = ApiConfig.get().getDefaultParse();
+        if (parseBean == null) {
+            parseBean = new ParseBean();
+            parseBean.setType(0);
+            parseBean.setUrl("");
+            LOG.i("订阅里没有解析接口，改用网页嗅探: " + webUrl);
+        }
+        doParse(parseBean);
+    }
+
+    /**
+     * 直接从播放页源码里找直链（{@link PageSniffer}）。
+     *
+     * <p>这一步排在所有解析器之前，因为它最便宜也最不打扰：一个 GET，不开网页、
+     * 不弹广告、不依赖第三方解析接口是否还活着。命中就直接播，连播放页都不用让用户看。</p>
+     *
+     * @param onMiss 页面源码里没找到直链时怎么办（走解析器 / 开网页嗅探）
+     * @return true 表示已接管（异步：稍后 playUrl 或 onMiss）；false 表示不适用
+     */
+    private boolean pageSourceSniff(final Runnable onMiss) {
+        if (TextUtils.isEmpty(webUrl)) return false;
+        if (!webUrl.toLowerCase(java.util.Locale.ROOT).startsWith("http")) return false;
+        // 只对「一眼是网页」的地址做：直链/代理地址没有源码可扫
+        if (!looksLikeWebPageUrl(webUrl)) return false;
+        if (webUrl.equals(pageSniffUrl)) return false;
+        pageSniffUrl = webUrl;
+        stopParse();
+        setTip("正在从页面源码里找播放地址", true, false);
+        PageSniffer.sniff(webUrl, webUserAgent, webHeaderMap, new PageSniffer.Callback() {
+            @Override
+            public void onFound(final String mediaUrl, final HashMap<String, String> headers) {
+                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                requireActivity().runOnUiThread(() -> {
+                    LOG.i("页面源码命中直链: " + mediaUrl);
+                    playUrl(mediaUrl, headers);
+                });
+            }
+
+            @Override
+            public void onNone(final String reason) {
+                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                requireActivity().runOnUiThread(() -> {
+                    LOG.i("页面源码没找到直链(" + reason + "): " + webUrl);
+                    if (onMiss != null) onMiss.run();
+                });
+            }
+        });
+        return true;
     }
 
     JSONObject jsonParse(String input, String json) throws JSONException {
@@ -2326,9 +2423,11 @@ public class PlayFragment extends BaseLazyFragment {
         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
         mHandler.removeMessages(MSG_SNIFF_COLLECT);
         mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
         sniffActive = false;
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("json_jx");
+        PageSniffer.cancel();
         try {
             SuperParse.stopJsonJx();
         } catch (Throwable th) {
@@ -2387,26 +2486,21 @@ public class PlayFragment extends BaseLazyFragment {
                     }
                     if (rs.has("parse") && rs.optInt("parse", 0) == 1) {
                         if (rs.has("ua")) webUserAgent = rs.optString("ua").trim();
-                        // json 解析与 WebView 嗅探并行，谁先出结果用谁
+                        // 先只跑 json 解析器：它出结果就完全不用开网页（也不会让用户看到广告）。
+                        // 8 秒还没结果才打开 web 解析器聚合页兜底，json 仍在跑，谁先出用谁
                         try {
                             new Thread(() -> {
                                 JSONObject res = SuperParse.doJsonJx(webUrl);
                                 rsJsonJX(res, true);
-                            }).start();
+                            }, "super-parse-json").start();
                         } catch (Throwable ignored) {
                         }
-                        if (!isAdded()) return;
-                        requireActivity().runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
-                                stopLoadWebView(false);
-                                setTip("正在嗅探播放地址", true, false);
-                                mHandler.removeMessages(100);
-                                mHandler.sendEmptyMessageDelayed(100, 20 * 1000);
-                                loadWebView(mixParseUrl);
-                            }
-                        });
+                        final String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
+                        setTip("正在用解析接口解析", true, false);
+                        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
+                        mHandler.sendMessageDelayed(
+                                mHandler.obtainMessage(MSG_SUPERPARSE_WEB, mixParseUrl),
+                                SUPERPARSE_WEB_DELAY_MS);
                     } else {
                         rsJsonJX(rs, false);
                     }
