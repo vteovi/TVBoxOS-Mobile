@@ -19,6 +19,7 @@ import com.github.tvbox.osc.util.AES;
 import com.github.tvbox.osc.util.AdBlocker;
 import com.github.tvbox.osc.util.DefaultConfig;
 import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.JarDownloader;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.LocalProxy;
 import com.github.tvbox.osc.util.MD5;
@@ -546,62 +547,40 @@ public class ApiConfig {
                 notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
-            String jarUrl = spiderStr.split(";md5;")[0].trim();
+            String[] parts = spiderStr.split(";md5;");
+            String jarUrl = parts[0].trim();
+            String md5 = parts.length > 1 ? parts[1].trim() : "";
             if (!jarUrl.startsWith("http")) { // img+/空地址交给正式加载逻辑处理
                 notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
-            final File jar = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
-            // 重新缓存要拿到上游最新的一版爬虫，所以不命中已有文件（仍是先写临时文件，成功才替换）
+            final File jar = JarDownloader.cacheFile(jarUrl);
+            // 重新缓存要拿到上游最新的一版爬虫，所以不命中已有文件（下载器仍是下完才替换）
             if (!force && jar.exists() && jar.length() > 0) {
                 notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
             notifyPrefetchProgress(callback, "正在下载爬虫程序…");
-            final File tmp = new File(jar.getAbsolutePath() + ".prefetch.tmp");
-            OkGo.<File>get(jarUrl)
-                    .headers("User-Agent", apiUserAgent())
-                    .headers("Accept", requestAccept)
-                    .execute(new AbsCallback<File>() {
-                        @Override
-                        public File convertResponse(okhttp3.Response response) throws Throwable {
-                            File dir = jar.getParentFile();
-                            if (dir != null && !dir.exists()) dir.mkdirs();
-                            if (tmp.exists()) tmp.delete();
-                            FileOutputStream fos = new FileOutputStream(tmp);
-                            try {
-                                fos.write(response.body().bytes());
-                                fos.flush();
-                            } finally {
-                                try {
-                                    fos.close();
-                                } catch (Throwable ignore) {
-                                }
-                            }
-                            return tmp;
-                        }
+            // 交给应用级下载器：可续传、会自动重试，切换页面/退到后台都不中断，进度实时可见
+            JarDownloader.get().download(jarUrl, md5, force, new JarDownloader.Callback() {
+                @Override
+                public void onProgress(long downloaded, long total) {
+                    notifyPrefetchProgress(callback, "正在下载爬虫程序 " + JarDownloader.progressText(downloaded, total));
+                }
 
-                        @Override
-                        public void onSuccess(Response<File> response) {
-                            File f = response.body();
-                            if (f != null && f.exists() && f.length() > 0) {
-                                if (jar.exists()) jar.delete();
-                                if (!f.renameTo(jar)) f.delete();
-                            }
-                            notifyPrefetchDone(callback, true, okMessage);
-                        }
-
-                        @Override
-                        public void onError(Response<File> response) {
-                            super.onError(response);
-                            if (tmp.exists()) tmp.delete();
-                            // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
-                            String warn = TextUtils.isEmpty(okMessage)
-                                    ? "爬虫下载失败，首次加载时会重试"
-                                    : okMessage + "；爬虫下载失败，首次加载会重试";
-                            notifyPrefetchDone(callback, true, warn);
-                        }
-                    });
+                @Override
+                public void onDone(boolean ok, File file, String message) {
+                    if (ok) {
+                        notifyPrefetchDone(callback, true, okMessage);
+                        return;
+                    }
+                    // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
+                    String warn = TextUtils.isEmpty(okMessage)
+                            ? "爬虫下载失败（" + message + "），首次加载时会重试"
+                            : okMessage + "；爬虫下载失败（" + message + "），首次加载会重试";
+                    notifyPrefetchDone(callback, true, warn);
+                }
+            });
         } catch (Throwable th) {
             th.printStackTrace();
             notifyPrefetchDone(callback, true, okMessage);
@@ -1032,85 +1011,103 @@ public class ApiConfig {
         boolean isJarInImg = jarUrl.startsWith("img+");
         jarUrl = jarUrl.replace("img+", "");
         final String jarUrlLog = jarUrl;
-        final boolean jarInImg = isJarInImg;
+        if (isJarInImg) {
+            // img+ 是把 jar 藏在图片接口后面（响应是文本再 base64），链路特殊，仍走原路径
+            downloadImgJar(cache, jarUrlLog, jarKey, loadSeq, callback);
+            return;
+        }
+        // 普通 http 爬虫交给应用级下载器：断点续传、自动重试，切换页面/退到后台都不中断，
+        // 首页和订阅页还能实时显示进度。下载器里已经是「先写 .part，校验通过才替换」。
+        JarDownloader.get().download(jarUrlLog, md5, false, new JarDownloader.Callback() {
+            @Override
+            public void onProgress(long downloaded, long total) {
+                // 进度由 JarDownloader 的应用级监听器广播给页面，这里不用管
+            }
+
+            @Override
+            public void onDone(boolean ok, File file, String message) {
+                if (!ok || file == null || !file.exists()) {
+                    System.out.println("csp.jar 下载失败: " + jarUrlLog + " -> " + message);
+                    // 下载失败时若本地还留着上次可用的 jar(比如网络抖动), 先加载旧缓存兜底,
+                    // 不让首页空转; 后续重新进首页/冷启动时会再校验更新。
+                    loadJarFileAsync(cache, jarKey, loadSeq, callback);
+                    return;
+                }
+                jarLoaderLoad(file, jarKey, loadSeq, callback, jarUrlLog);
+            }
+        });
+    }
+
+    /** dex 加载统一放到 jar 线程池：绝不在下载/网络回调线程里做阻塞加载 */
+    private void jarLoaderLoad(final File target, final String jarKey, final long loadSeq,
+                               final LoadConfigCallback callback, final String source) {
+        jarLoadExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (jarLoader.load(target.getAbsolutePath(), jarKey, loadSeq)) {
+                    callback.success();
+                } else {
+                    // 便于定位: 若是错误页而非 jar, 这里的大小/文件头会很明显
+                    System.out.println("csp.jar 加载失败: " + target.getAbsolutePath()
+                            + " 大小=" + target.length() + " 来源=" + source);
+                    callback.error("");
+                }
+            }
+        });
+    }
+
+    /** img+ 形式的爬虫：jar 藏在图片接口后面，响应是文本，取出 base64 再解码 */
+    private void downloadImgJar(final File cache, final String jarUrl, final String jarKey,
+                                final long loadSeq, final LoadConfigCallback callback) {
         OkGo.<File>get(jarUrl)
                 .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<File>() {
-
-            @Override
-            public File convertResponse(okhttp3.Response response) throws Throwable {
-                File cacheDir = cache.getParentFile();
-                if (!cacheDir.exists())
-                    cacheDir.mkdirs();
-                // 先写临时文件，下载完整后再替换正式缓存。
-                // 之前是直接覆盖 csp_xxx.jar：下载到一半断网、被超时打断或进程被杀，
-                // 就会把上一份能用的 jar 换成一个残缺文件，下次启动校验不过再重下，
-                // 于是永远卡在"下载中"这一步。写临时文件后，旧 jar 在下载期间始终完好。
-                File tmp = new File(cache.getAbsolutePath() + ".tmp");
-                if (tmp.exists())
-                    tmp.delete();
-                FileOutputStream fos = new FileOutputStream(tmp);
-                try {
-                    if (jarInImg) {
-                        String respData = response.body().string();
-                        byte[] imgJar = getImgJar(respData);
-                        fos.write(imgJar);
-                    } else {
-                        fos.write(response.body().bytes());
-                    }
-                    fos.flush();
-                } finally {
-                    try {
-                        fos.close();
-                    } catch (Throwable ignore) {
-                    }
-                }
-                return tmp;
-            }
-
-            @Override
-            public void onSuccess(Response<File> response) {
-                final File tmp = response.body();
-                // 校验一下内容：错误页、半截文件在这一步挡掉，不让它污染缓存
-                if (tmp == null || !tmp.exists() || !looksLikeJar(tmp)) {
-                    if (tmp != null && tmp.exists())
-                        tmp.delete();
-                    System.out.println("csp.jar 下载内容异常, 保留旧缓存: " + jarUrlLog);
-                    loadJarFileAsync(cache, jarKey, loadSeq, callback);
-                    return;
-                }
-                if (cache.exists() && !cache.delete()) {
-                    System.out.println("csp.jar 旧缓存删除失败: " + cache.getAbsolutePath());
-                }
-                final File target = tmp.renameTo(cache) ? cache : tmp;
-                // dex 加载（老机型首次优化要好几秒）不能占着 OkGo 的下载回调线程：
-                // 下载线程要尽快空出来接后面的请求，加载交给 jar 线程池排队
-                jarLoadExecutor.execute(new Runnable() {
                     @Override
-                    public void run() {
-                        if (jarLoader.load(target.getAbsolutePath(), jarKey, loadSeq)) {
-                            callback.success();
-                        } else {
-                            // 便于定位: 若是错误页而非 jar, 这里的大小/文件头会很明显
-                            System.out.println("csp.jar 加载失败: " + target.getAbsolutePath()
-                                    + " 大小=" + target.length() + " 来源=" + jarUrlLog);
-                            callback.error("");
+                    public File convertResponse(okhttp3.Response response) throws Throwable {
+                        File cacheDir = cache.getParentFile();
+                        if (!cacheDir.exists()) cacheDir.mkdirs();
+                        // 先写临时文件，下载完整后再替换正式缓存：中途断网/进程被杀不会毁掉旧 jar
+                        File tmp = new File(cache.getAbsolutePath() + ".img.tmp");
+                        if (tmp.exists()) tmp.delete();
+                        FileOutputStream fos = new FileOutputStream(tmp);
+                        try {
+                            String respData = response.body().string();
+                            fos.write(getImgJar(respData));
+                            fos.flush();
+                        } finally {
+                            try {
+                                fos.close();
+                            } catch (Throwable ignore) {
+                            }
                         }
+                        return tmp;
+                    }
+
+                    @Override
+                    public void onSuccess(Response<File> response) {
+                        final File tmp = response.body();
+                        if (tmp == null || !tmp.exists() || !looksLikeJar(tmp)) {
+                            if (tmp != null && tmp.exists()) tmp.delete();
+                            System.out.println("csp.jar(img) 下载内容异常, 保留旧缓存: " + jarUrl);
+                            loadJarFileAsync(cache, jarKey, loadSeq, callback);
+                            return;
+                        }
+                        if (cache.exists() && !cache.delete()) {
+                            System.out.println("csp.jar 旧缓存删除失败: " + cache.getAbsolutePath());
+                        }
+                        final File target = tmp.renameTo(cache) ? cache : tmp;
+                        jarLoaderLoad(target, jarKey, loadSeq, callback, jarUrl);
+                    }
+
+                    @Override
+                    public void onError(Response<File> response) {
+                        super.onError(response);
+                        System.out.println("csp.jar(img) 下载失败: " + jarUrl + " -> "
+                                + (response.getException() != null ? response.getException().getMessage() : ""));
+                        loadJarFileAsync(cache, jarKey, loadSeq, callback);
                     }
                 });
-            }
-
-            @Override
-            public void onError(Response<File> response) {
-                super.onError(response);
-                System.out.println("csp.jar 下载失败: " + jarUrlLog + " -> "
-                        + (response.getException() != null ? response.getException().getMessage() : ""));
-                // 下载失败时若本地还留着上次可用的 jar(比如网络抖动), 先加载旧缓存兜底,
-                // 不让首页空转; 后续重新进首页/冷启动时会再校验更新。
-                loadJarFileAsync(cache, jarKey, loadSeq, callback);
-            }
-        });
     }
 
     /** 在 jar 线程池里加载一个已经落盘的 jar，失败就回调 error，绝不在回调线程里做阻塞加载 */
