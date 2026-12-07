@@ -742,9 +742,8 @@ public class PlayFragment extends BaseLazyFragment {
                     .append("已自动试过 IJK；仍失败可点「换个内置播放器」或「用外部播放器打开」。");
         }
         if (!TextUtils.isEmpty(mCurrentUrl)) {
-            String u = mCurrentUrl;
-            if (u.length() > 220) u = u.substring(0, 220) + "…";
-            sb.append("\n地址：").append(u);
+            // 不截断：这个地址用户要拿去别处排查/贴给别人，截一半等于没用
+            sb.append("\n地址：").append(mCurrentUrl);
         }
         if (mCurrentUrl != null && mCurrentUrl.startsWith("proxy://"))
             sb.append("\n提示：这是 App 内部代理地址，外部播放器打不开");
@@ -776,16 +775,10 @@ public class PlayFragment extends BaseLazyFragment {
                 final String full = detail + "\n" + probe.text;
                 // 地址返回的是网页：Exo 报 3002、IJK 报 -10000 都是必然的，
                 // 换内核永远不会有用，直接开网页嗅探去页面里取真实直链
-                if (probe.webPage) {
-                    webUrl = url;
-                    if (pageSourceSniff(() -> {
-                        if (!startWebSniff(url, full)) {
-                            setTip("播放失败，点此查看详情", false, true);
-                            showPlaybackErrorDialog(full);
-                        }
-                    })) return;
-                    if (startWebSniff(url, full)) return;
-                }
+                // 探测到返回的是网页：不再自动把用户拉去看网页（多数是广告页，点了也播不了），
+                // 先把「错误 + 探测结论 + 完整地址」弹出来，想试嗅探由用户在弹窗里自己点
+                webUrl = url;
+                playErrorCanSniff = probe.webPage;
                 setTip("播放失败，点此查看详情", false, true);
                 showPlaybackErrorDialog(full);
             });
@@ -1206,9 +1199,17 @@ public class PlayFragment extends BaseLazyFragment {
      *    该修的是爬虫/运行时，不是嗅探。</p>
      */
     private String withSourceSummary(String detail) {
-        if (TextUtils.isEmpty(lastSpiderRaw)) return detail;
-        if (detail != null && detail.contains("爬虫返回：")) return detail;
-        return sourceKindText() + "\n爬虫返回：" + lastSpiderRaw + "\n\n" + detail;
+        StringBuilder sb = new StringBuilder();
+        if (!TextUtils.isEmpty(lastSpiderRaw) && (detail == null || !detail.contains("爬虫返回："))) {
+            sb.append(sourceKindText()).append("\n爬虫返回：").append(lastSpiderRaw).append("\n\n");
+        }
+        sb.append(detail == null ? "" : detail);
+        // 完整地址单独一行：解析失败时还没有播放地址，这时给的是爬虫交过来的页面地址
+        String addr = !TextUtils.isEmpty(mCurrentUrl) ? mCurrentUrl : webUrl;
+        if (!TextUtils.isEmpty(addr) && sb.indexOf(addr) < 0) {
+            sb.append("\n\n地址：").append(addr);
+        }
+        return sb.toString();
     }
 
     /** 这个源是哪一类爬虫：.py（内置 CPython）/ .js / jar（含 csp_ 云爬虫）/ 采集站 */
@@ -1275,7 +1276,10 @@ public class PlayFragment extends BaseLazyFragment {
         // 先把「爬虫这一层到底交给我们什么」写进弹窗：开网页嗅探是因为爬虫给的就是网页，
         // 不是因为嗅探抢了爬虫的活。不写这一行，用户只能看到「打不开」。
         final String message = withSourceSummary(detail);
-        final String[] items = new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
+        final boolean canSniff = playErrorCanSniff && !TextUtils.isEmpty(mCurrentUrl);
+        final String[] items = canSniff
+                ? new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板", "用网页嗅探试试"}
+                : new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
         AlertDialog dialog = new AlertDialog.Builder(requireContext())
                 .setTitle("播放失败")
                 .setMessage(message + "\n\n（长按上面的文字可直接选中复制）")
@@ -1296,10 +1300,17 @@ public class PlayFragment extends BaseLazyFragment {
                         case 3:
                             copyPlayError(message);
                             break;
+                        case 4:
+                            // 用户明确点了才开：页面多是广告页，自动开会被当成「我们搞错了播放页」
+                            startWebSniff(mCurrentUrl, message);
+                            break;
                     }
                 })
                 .setNegativeButton("关闭", null)
-                .setOnDismissListener(d -> playErrorDialogShowing = false)
+                .setOnDismissListener(d -> {
+                    playErrorDialogShowing = false;
+                    playErrorCanSniff = false;
+                })
                 .create();
         dialog.show();
         // 系统 AlertDialog 的 message 默认不可选中，用户没法复制错误码；这里打开选中
@@ -2068,6 +2079,8 @@ public class PlayFragment extends BaseLazyFragment {
     private String ijkFallbackUrl = null;
     /** 正在探测地址返回内容，避免连续错误回调叠出多个探测线程 */
     private boolean addressProbing = false;
+    /** 这次失败是不是「地址返回的是网页」：是的话弹窗多给一个「用网页嗅探试试」 */
+    private boolean playErrorCanSniff = false;
     /** 网页嗅探超时消息（100 已被原来的嗅探错误占用） */
     private static final int MSG_SNIFF_TIMEOUT = 101;
     /** 从页面里读 video 当前地址（很多播放器把真实源挂在 video 上） */
@@ -2480,7 +2493,9 @@ public class PlayFragment extends BaseLazyFragment {
                         if (res != null && res.has("url") && !res.optString("url").isEmpty()) {
                             rsJsonJX(res, false);
                         } else {
-                            setTip("解析错误", false, true);
+                            setTip("解析错误，点此查看详情", false, true);
+                            showPlaybackErrorDialog("所有解析接口都没有解析出可播地址。\n"
+                                    + "常见原因：解析接口失效、站点换了取流方式，或者这个站的播放页需要特定解析器。");
                         }
                         return;
                     }
