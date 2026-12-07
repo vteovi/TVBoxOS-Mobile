@@ -283,6 +283,14 @@ public class SourceViewModel extends ViewModel {
     public void getList(MovieSort.SortData sortData, int page) {
         final int seq = ++listSeq;
         SourceBean homeSourceBean = ApiConfig.get().getHomeSourceBean();
+        // Python 爬虫是可插拔插件、默认关闭：停用时 py 源直接回空结果，
+        // 不然要等 25s 超时 + 3 轮空结果重试，用户只看到一片空白
+        if (com.github.tvbox.osc.util.py.PyLoader.isPython(homeSourceBean.getApi())
+                && !com.github.tvbox.osc.util.py.PyLoader.isEnabled()) {
+            LOG.i("getList: py spider disabled, skip " + homeSourceBean.getKey());
+            listResult.postValue(null);
+            return;
+        }
         int type = homeSourceBean.getType();
         if (type == 3) {
             spThreadPool.execute(new Runnable() {
