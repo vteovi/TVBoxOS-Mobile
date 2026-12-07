@@ -1174,6 +1174,14 @@ public class PlayFragment extends BaseLazyFragment {
         int hash = path.indexOf('#');
         if (hash > 0) path = path.substring(0, hash);
         String lower = path.toLowerCase(java.util.Locale.ROOT);
+        // 站点根地址也算网页：Python 爬虫解析失败时最典型的返回值就是 self.host，
+        // 它没有扩展名，以前会被当成直链丢给播放器，白等十几秒换来 IJK -10000
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String p = uri.getPath();
+            if (TextUtils.isEmpty(p) || "/".equals(p)) return true;
+        } catch (Throwable ignored) {
+        }
         return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".shtml")
                 || lower.endsWith(".php") || lower.endsWith(".asp") || lower.endsWith(".aspx")
                 || lower.endsWith(".jsp");
@@ -1187,6 +1195,8 @@ public class PlayFragment extends BaseLazyFragment {
 
     /** 爬虫最近一次 playerContent 的原始返回（脱敏后），用于说清「为什么落到网页嗅探」 */
     private String lastSpiderRaw = "";
+    /** 爬虫诊断的原始 JSON（含它刚刚请求过的地址），爬虫解析失败时拿来当抓取起点 */
+    private String lastSpiderDiagJson = "";
     /** Python 爬虫运行时的诊断：最近发出的请求 + 脚本打印的内容 */
     private String lastSpiderDiag = "";
 
@@ -1290,7 +1300,11 @@ public class PlayFragment extends BaseLazyFragment {
                     int code = one.optInt("s", 0);
                     sb.append("\n  ").append(one.optString("m", "GET")).append(" ")
                             .append(code > 0 ? String.valueOf(code) : "-")
-                            .append(" ").append(one.optInt("t", 0)).append("ms ").append(u);
+                            .append(" ").append(one.optInt("t", 0)).append("ms");
+                    // 200 但 0 字节 = 页面是空壳，脚本再怎么写都解析不出东西
+                    int size = one.optInt("b", -1);
+                    if (size >= 0) sb.append(" ").append(size).append("B");
+                    sb.append(" ").append(u);
                     String err = one.optString("e", "");
                     if (!TextUtils.isEmpty(err)) sb.append(" → ").append(err);
                 }
@@ -1913,6 +1927,7 @@ public class PlayFragment extends BaseLazyFragment {
                     progressKey = info.optString("proKey", null);
                     lastSpiderRaw = briefSpiderResult(info);
                     lastSpiderDiag = formatPyDiag(info.optString("_diag", ""));
+                    lastSpiderDiagJson = info.optString("_diag", "");
                     // parse 缺省值的差异：老 TVBox 缺省按 1（一律走解析），Fongmi 缺省按 0（直接播爬虫给的地址）。
                     // 按 1 会让「爬虫已经给出可播地址」的源白走一遍解析、最后开网页；
                     // 按 0 又会让「爬虫给的是网页」的源白试一遍播放器。折中：缺省时看地址，
@@ -1962,18 +1977,23 @@ public class PlayFragment extends BaseLazyFragment {
                     } else {
                         mController.showParse(false);
                         final String target = playUrl + url;
-                        // 地址本身就是网页（.html/.php…）时别交给播放器：只会换来
-                        // Exo 3002 + IJK -10000，白等十几秒。先扫页面源码（不开网页、
-                        // 不弹广告），扫不到直链再开网页嗅探
-                        if (looksLikeWebPageUrl(target)) {
-                            webUrl = target;
-                            final HashMap<String, String> targetHeaders = headers;
-                            if (pageSourceSniff(() -> {
-                                if (!startWebSniff(target, "")) playUrl(target, targetHeaders);
-                            })) return;
-                            if (startWebSniff(target, "")) return;
-                        }
-                        playUrl(target, headers);
+                        final HashMap<String, String> targetHeaders = headers;
+                        // 爬虫给的地址不是直链（网页 / 站点根地址）时别急着交给播放器：
+                        // 先让 App 自己的 OkHttp 从页面里把播放页和 m3u8 挖出来。
+                        // Python 爬虫解析播放列表失败时最典型的返回就是 self.host，
+                        // 交给播放器只会换来 Exo 3002 / IJK -10000，白等十几秒。
+                        Runnable webFallback = () -> {
+                            if (looksLikeWebPageUrl(target)) {
+                                webUrl = target;
+                                if (pageSourceSniff(() -> {
+                                    if (!startWebSniff(target, "")) playUrl(target, targetHeaders);
+                                })) return;
+                                if (startWebSniff(target, "")) return;
+                            }
+                            playUrl(target, targetHeaders);
+                        };
+                        if (crawlerPageSniff(target, webFallback)) return;
+                        webFallback.run();
                     }
                 } catch (Throwable th) {
                     LogUtils.e(th.toString());
@@ -2481,6 +2501,85 @@ public class PlayFragment extends BaseLazyFragment {
             }
         });
         return true;
+    }
+
+    /**
+     * 爬虫给的地址不像直链时，用 App 自己的 OkHttp 去页面里找。
+     *
+     * <p>起点优先用爬虫<b>刚刚请求过的详情页</b>：脚本虽然没解析出播放地址，
+     * 但那个页面确实是这一部片的详情页 —— 诊断里的请求记录就是现成的线索。
+     * 拿不到再退回爬虫返回的地址。找到 m3u8 就直接播，找不到交给 {@code onMiss} 走原来的兜底。</p>
+     *
+     * @return true 表示已经接管（结果通过回调返回），false 表示这次不归它管
+     */
+    private boolean crawlerPageSniff(String target, final Runnable onMiss) {
+        if (TextUtils.isEmpty(target) || !target.startsWith("http")) return false;
+        if (looksLikeMediaUrl(target)) return false;
+        final String seed = pickSniffSeed(target);
+        if (TextUtils.isEmpty(seed) || seed.equals(pageSniffUrl)) return false;
+        pageSniffUrl = seed;
+        webUrl = seed;
+        setTip("正在从页面里找播放地址", true, false);
+        PageSniffer.discover(seed, mVodInfo == null ? "" : mVodInfo.id, webUserAgent, webHeaderMap,
+                new PageSniffer.Callback() {
+                    @Override
+                    public void onFound(final String mediaUrl, final HashMap<String, String> headers) {
+                        if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                        requireActivity().runOnUiThread(() -> {
+                            LOG.i("页面发现直链: " + mediaUrl);
+                            playUrl(mediaUrl, headers);
+                        });
+                    }
+
+                    @Override
+                    public void onNone(String reason) {
+                        if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                        requireActivity().runOnUiThread(() -> {
+                            LOG.i("页面发现失败(" + reason + "): " + seed);
+                            if (onMiss != null) onMiss.run();
+                        });
+                    }
+                });
+        return true;
+    }
+
+    /**
+     * 从爬虫的请求记录里挑一条「像详情页」的地址当抓取起点。
+     *
+     * <p>优先挑 URL 里带本片 id 的那条（连续看多部片时，deque 里还留着上一部的记录）；
+     * 都没有就用爬虫返回的地址兜底。</p>
+     */
+    private String pickSniffSeed(String target) {
+        String vodId = mVodInfo == null || TextUtils.isEmpty(mVodInfo.id) ? "" : mVodInfo.id.trim();
+        String seed = "";
+        String fallback = "";
+        if (!TextUtils.isEmpty(lastSpiderDiagJson)) {
+            try {
+                org.json.JSONObject diag = new org.json.JSONObject(lastSpiderDiagJson);
+                org.json.JSONArray req = diag.optJSONArray("req");
+                if (req != null) {
+                    for (int i = req.length() - 1; i >= 0; i--) {
+                        org.json.JSONObject one = req.optJSONObject(i);
+                        if (one == null) continue;
+                        String u = one.optString("u", "");
+                        if (!u.startsWith("http")) continue;
+                        String lower = u.toLowerCase(java.util.Locale.ROOT);
+                        if (!(lower.contains("voddetail") || lower.contains("/detail")
+                                || lower.contains("vod/detail"))) {
+                            continue;
+                        }
+                        if (!vodId.isEmpty() && u.contains(vodId)) {
+                            seed = u;
+                            break;
+                        }
+                        if (fallback.isEmpty()) fallback = u;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (TextUtils.isEmpty(seed)) seed = fallback;
+        return TextUtils.isEmpty(seed) ? target : seed;
     }
 
     JSONObject jsonParse(String input, String json) throws JSONException {

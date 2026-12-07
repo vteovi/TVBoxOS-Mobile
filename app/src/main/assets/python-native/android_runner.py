@@ -38,7 +38,7 @@ _EXC_LOG = collections.deque(maxlen=40)
 _DIAG_LOCK = threading.Lock()
 
 
-def _note_req(method, url, status=None, err=None, cost_ms=None):
+def _note_req(method, url, status=None, err=None, cost_ms=None, size=None):
     try:
         with _DIAG_LOCK:
             _REQ_LOG.append({
@@ -47,9 +47,26 @@ def _note_req(method, url, status=None, err=None, cost_ms=None):
                 "s": status,
                 "e": (str(err)[:160] if err else ""),
                 "t": cost_ms,
+                "b": size,
             })
     except Exception:
         pass
+
+
+def _body_size(resp, kwargs=None):
+    """响应体大小。
+
+    「HTTP 200 但内容为空」是反爬最常见的一招：状态码好看，页面其实是空壳，
+    脚本解析当然一条数据都拿不到。诊断里带上它，一眼能分清是脚本解析挂了还是被站点拦了。
+    """
+    try:
+        if kwargs and kwargs.get("stream"):
+            raw = resp.headers.get("Content-Length")
+            return int(raw) if raw and str(raw).isdigit() else None
+        body = resp.content
+        return len(body) if body is not None else 0
+    except Exception:
+        return None
 
 
 def _note_exc(msg, where=""):
@@ -159,8 +176,13 @@ def _install_urllib_capture():
                 _note_req("URLLIB", target, None, exc, int((time.time() - started) * 1000))
                 raise
             try:
+                headers = getattr(resp, "headers", None)
+                size = None
+                if headers is not None:
+                    raw = headers.get("Content-Length")
+                    size = int(raw) if raw and str(raw).isdigit() else None
                 _note_req("URLLIB", target, getattr(resp, "status", None), None,
-                          int((time.time() - started) * 1000))
+                          int((time.time() - started) * 1000), size)
             except Exception:
                 pass
             return resp
@@ -206,7 +228,7 @@ def _harden_requests_library():
                     raise
                 try:
                     _note_req(method, url, getattr(resp, "status_code", None), None,
-                              int((time.time() - started) * 1000))
+                              int((time.time() - started) * 1000), _body_size(resp, kwargs))
                 except Exception:
                     pass
                 return resp

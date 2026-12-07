@@ -52,6 +52,21 @@ public final class PageSniffer {
     private static final Pattern IFRAME = Pattern.compile(
             "(?i)<iframe[^>]+?src\\s*=\\s*[\"']([^\"']+)[\"']");
 
+    private static final Pattern HREF = Pattern.compile(
+            "(?i)href\\s*=\\s*[\"']([^\"']{2,300})[\"']");
+
+    /**
+     * 被 percent-encoding 的绝对地址：{@code https%3A%2F%2Fhost%2Findex.m3u8}。
+     *
+     * <p>苹果CMS 的播放页把真正的地址塞在 {@code var player_aaaa={"url":"…"}} 里，
+     * 整串是编码过的，里面有 {@code .m3u8} 却没有 {@code //}，只看原文会漏掉。</p>
+     */
+    private static final Pattern ENCODED_URL = Pattern.compile(
+            "(?i)https?%3A%2F%2F[\\w%\\-._~:/?#\\[\\]@!$&'()*+,;=]+");
+
+    /** 一次发现最多试几个播放页，防止在导航链接上打转 */
+    private static final int MAX_PLAY_PAGE = 4;
+
     private PageSniffer() {
     }
 
@@ -93,6 +108,164 @@ public final class PageSniffer {
             OkGo.getInstance().cancelTag(TAG);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 从「详情页 / 站点首页」这类<b>非播放页</b>出发找直链：先找播放页，再抓播放页源码。
+     *
+     * <p>为什么需要它：Python 爬虫的 {@code detailContent} 解析播放列表失败时，
+     * 常常把每一集的地址直接写成 {@code self.host}（站点根地址），{@code playerContent}
+     * 拿着这个地址再去请求一次首页，同样解析不出来，最后返回的还是根地址。
+     * 这种源在播放器里只会得到「返回的是网页」。此时脚本已经没救了，但页面本身是真的 ——
+     * 用 App 自己的 OkHttp 把「详情页 → 播放页 → m3u8」这条路走一遍，往往能直接播。</p>
+     *
+     * @param seedUrl 起点页面（详情页最好；退而求其次用爬虫返回的地址）
+     * @param vodId   影片 id，用来在页面里认领「属于这一部片」的播放链接，可空
+     */
+    public static void discover(String seedUrl, String vodId, String userAgent,
+                                HashMap<String, String> extra, final Callback callback) {
+        if (TextUtils.isEmpty(seedUrl) || callback == null) {
+            if (callback != null) callback.onNone("没有可用的页面地址");
+            return;
+        }
+        final String ua = TextUtils.isEmpty(userAgent) ? com.github.tvbox.osc.api.ApiConfig.apiUserAgent() : userAgent;
+        loadHtml(seedUrl, ua, extra, new HtmlCallback() {
+            @Override
+            public void onHtml(String html) {
+                List<String> found = scan(html, seedUrl);
+                if (!found.isEmpty()) {
+                    callback.onFound(found.get(0), mediaHeaders(seedUrl, ua));
+                    return;
+                }
+                List<String> pages = playPages(html, seedUrl, vodId);
+                if (pages.isEmpty()) {
+                    callback.onNone("页面里没有播放页链接");
+                    return;
+                }
+                tryPages(pages, 0, ua, extra, callback);
+            }
+
+            @Override
+            public void onFail(String reason) {
+                callback.onNone(reason);
+            }
+        });
+    }
+
+    /** 逐个试播放页，第一个扫到直链就返回 */
+    private static void tryPages(final List<String> pages, final int index, final String ua,
+                                 final HashMap<String, String> extra, final Callback callback) {
+        if (index >= pages.size()) {
+            callback.onNone("播放页里没有直链");
+            return;
+        }
+        sniff(pages.get(index), ua, extra, new Callback() {
+            @Override
+            public void onFound(String mediaUrl, HashMap<String, String> headers) {
+                callback.onFound(mediaUrl, headers);
+            }
+
+            @Override
+            public void onNone(String reason) {
+                tryPages(pages, index + 1, ua, extra, callback);
+            }
+        });
+    }
+
+    private interface HtmlCallback {
+        void onHtml(String html);
+
+        void onFail(String reason);
+    }
+
+    /** 只取 HTML，不做分析：discover 的第一步 */
+    private static void loadHtml(final String url, final String ua,
+                                 final HashMap<String, String> extra, final HtmlCallback callback) {
+        final HashMap<String, String> headers = new HashMap<>();
+        if (extra != null) headers.putAll(extra);
+        if (!TextUtils.isEmpty(ua)) headers.put("User-Agent", ua);
+        try {
+            OkGo.<String>get(url)
+                    .tag(TAG)
+                    .headers(toHttpHeaders(headers))
+                    .execute(new AbsCallback<String>() {
+                        @Override
+                        public String convertResponse(okhttp3.Response response) throws Throwable {
+                            if (response.body() == null) return "";
+                            BufferedSource source = response.body().source();
+                            try {
+                                source.request(MAX_HTML);
+                                return source.buffer().snapshot().utf8();
+                            } finally {
+                                try {
+                                    source.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onSuccess(Response<String> response) {
+                            callback.onHtml(response.body() == null ? "" : response.body());
+                        }
+
+                        @Override
+                        public void onError(Response<String> response) {
+                            super.onError(response);
+                            Throwable th = response.getException();
+                            callback.onFail("页面请求失败：" + (th == null ? "未知" : String.valueOf(th.getMessage())));
+                        }
+                    });
+        } catch (Throwable th) {
+            callback.onFail("页面请求异常：" + th.getMessage());
+        }
+    }
+
+    /**
+     * 从详情页 HTML 里挑出候选播放页。
+     *
+     * <p>不追求精确：站点模板千差万别，先用「像播放页的名字」筛一遍
+     * （vodplay / play / player / -1-1.html / vid=），再用影片 id 兜一层，
+     * 剩下的交给 {@link #scan(String, String)} 判断页面里有没有 m3u8。</p>
+     */
+    static List<String> playPages(String html, String baseUrl, String vodId) {
+        List<String> result = new ArrayList<>();
+        if (TextUtils.isEmpty(html)) return result;
+        String id = TextUtils.isEmpty(vodId) ? "" : vodId.trim().toLowerCase(Locale.ROOT);
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        Matcher matcher = HREF.matcher(html);
+        while (matcher.find() && set.size() < MAX_PLAY_PAGE) {
+            String abs = resolve(baseUrl, matcher.group(1));
+            if (TextUtils.isEmpty(abs)) continue;
+            String lower = abs.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith("http")) continue;
+            if (abs.equalsIgnoreCase(baseUrl)) continue;
+            // 详情页自己、静态资源：都不是播放页
+            if (lower.contains("voddetail") || lower.contains("/detail")
+                    || lower.endsWith(".css") || lower.endsWith(".js") || lower.endsWith(".jpg")
+                    || lower.endsWith(".png") || lower.endsWith(".gif") || lower.endsWith(".ico")) {
+                continue;
+            }
+            boolean named = lower.contains("vodplay") || lower.contains("/play")
+                    || lower.contains("player") || lower.contains("-1-1.")
+                    || lower.contains("vid=");
+            boolean idHit = !id.isEmpty() && lower.contains(id);
+            if (!named && !idHit) continue;
+            set.add(abs);
+        }
+        result.addAll(set);
+        // 名字最像播放页的排前面：m3u8 多半就在第一个
+        result.sort((a, b) -> pageRank(b) - pageRank(a));
+        return result;
+    }
+
+    private static int pageRank(String url) {
+        String lower = url.toLowerCase(Locale.ROOT);
+        int score = 0;
+        if (lower.contains(".m3u8")) score += 100;
+        if (lower.contains("vodplay")) score += 10;
+        if (lower.contains("/play")) score += 5;
+        return score;
     }
 
     private static void fetch(final String url, final int depth, final String referer,
@@ -201,6 +374,20 @@ public final class PageSniffer {
             if (TextUtils.isEmpty(abs)) continue;
             if (abs.equalsIgnoreCase(baseUrl)) continue;
             set.add(abs);
+        }
+        // 编码过的地址还原后再扫一遍（苹果CMS 的 player_aaaa 就长这样）
+        Matcher encoded = ENCODED_URL.matcher(text);
+        while (encoded.find() && set.size() < 8) {
+            try {
+                String decoded = java.net.URLDecoder.decode(encoded.group(), "UTF-8");
+                Matcher inner = MEDIA.matcher(decoded);
+                if (!inner.find()) continue;
+                String abs = resolve(baseUrl, inner.group());
+                if (TextUtils.isEmpty(abs)) continue;
+                if (abs.equalsIgnoreCase(baseUrl)) continue;
+                set.add(abs);
+            } catch (Throwable ignored) {
+            }
         }
         result.addAll(set);
         result.sort((a, b) -> rank(a) - rank(b));
