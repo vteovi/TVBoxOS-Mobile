@@ -14,8 +14,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
+import android.os.SystemClock;
 import android.text.TextUtils;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -42,6 +45,8 @@ import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.DiffUtil;
 
 import com.github.tvbox.osc.util.MediaProbe;
+import com.github.tvbox.osc.util.SniffRule;
+import com.github.tvbox.osc.util.SniffRules;
 import com.github.tvbox.osc.util.Utils;
 import com.blankj.utilcode.util.LogUtils;
 import com.blankj.utilcode.util.RegexUtils;
@@ -805,6 +810,10 @@ public class PlayFragment extends BaseLazyFragment {
             webHeaderMap = sniffHeaders;
         }
         webUrl = url;
+        // 规则状态按页面算：新页面重新查一次规则，上一页没跑完的脚本/点击作废
+        sniffRule = null;
+        sniffPageGen = 0;
+        sniffRuleScriptDone = false;
         initParseLoadFound();
         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
         mHandler.postDelayed(sniffTimeoutTask, SNIFF_TIMEOUT_MS);
@@ -915,6 +924,154 @@ public class PlayFragment extends BaseLazyFragment {
         } catch (Throwable th) {
             th.printStackTrace();
         }
+    }
+
+    /** 当前页面命中的订阅规则；null 表示这个站没有规则，嗅探时不做任何自动操作 */
+    private SniffRule sniffRule;
+    /** 页面代号：每次 onPageFinished 递增，用来废弃上一页还没跑完的规则脚本/点击 */
+    private int sniffPageGen = 0;
+    /** 规则里的 script 只在当前页面跑一次 */
+    private boolean sniffRuleScriptDone = false;
+    /** 规则点击：元素还没出现时重试的次数与间隔（与 Fongmi 的 WebViewClicker 一致） */
+    private static final int SNIFF_CLICK_ATTEMPTS = 20;
+    private static final long SNIFF_CLICK_RETRY_MS = 250L;
+    private static final long SNIFF_CLICK_UP_MS = 50L;
+
+    /** 这个页面的 host 命中了哪条订阅规则 */
+    private SniffRule sniffRuleFor(String url) {
+        try {
+            if (TextUtils.isEmpty(url)) return null;
+            String host = android.net.Uri.parse(url).getHost();
+            return SniffRules.forHost(host);
+        } catch (Throwable th) {
+            return null;
+        }
+    }
+
+    /**
+     * 执行订阅规则：先跑 script（按顺序），再按 click 里的选择器点。
+     *
+     * <p>这就是 Fongmi 在网页里「点得对」的全部秘密——不是靠猜按钮位置，而是订阅作者在
+     * {@code rules} 里写明了 {@code click: [".play-btn"]} 这类选择器，客户端照着点。
+     * 我们的差别在于：没有这条规则时绝不点任何东西，避免点到广告/暂停。</p>
+     */
+    private void applySniffRule() {
+        final SniffRule rule = sniffRule;
+        if (!sniffActive || rule == null || mSysWebView == null || !isAdded()) return;
+        final int gen = sniffPageGen;
+        final List<String> clicks = rule.getClick();
+        if (!rule.getScript().isEmpty() && !sniffRuleScriptDone) {
+            sniffRuleScriptDone = true;
+            LOG.i("嗅探规则 " + rule.getName() + "：先跑 " + rule.getScript().size() + " 段脚本");
+            runRuleScripts(rule.getScript(), 0, gen,
+                    () -> clickRuleSelectors(clicks, 0, 0, gen));
+        } else if (!clicks.isEmpty()) {
+            LOG.i("嗅探规则 " + rule.getName() + "：按选择器点 " + clicks.size() + " 个");
+            clickRuleSelectors(clicks, 0, 0, gen);
+        }
+    }
+
+    /** 按顺序执行规则里的 JS；全部跑完（或页面已换）后回调 */
+    private void runRuleScripts(final List<String> scripts, final int index, final int gen,
+                                final Runnable done) {
+        if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
+        if (index >= scripts.size()) {
+            if (done != null) done.run();
+            return;
+        }
+        String js = scripts.get(index);
+        if (TextUtils.isEmpty(js)) {
+            runRuleScripts(scripts, index + 1, gen, done);
+            return;
+        }
+        try {
+            mSysWebView.evaluateJavascript(js, value -> runRuleScripts(scripts, index + 1, gen, done));
+        } catch (Throwable th) {
+            th.printStackTrace();
+            runRuleScripts(scripts, index + 1, gen, done);
+        }
+    }
+
+    /**
+     * 按规则里的选择器点一次：量出元素中心，再送一对真实触摸（DOWN/UP）。
+     *
+     * <p>只对规则写明的选择器这么做；元素还没出现时每 250ms 重试，最多 20 次，
+     * 出现不了就跳过这一个选择器，绝不改成「点页面正中」这种猜法。</p>
+     */
+    private void clickRuleSelectors(final List<String> selectors, final int index,
+                                    final int attempt, final int gen) {
+        if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
+        if (selectors == null || index >= selectors.size()) return;
+        final String selector = selectors.get(index);
+        if (TextUtils.isEmpty(selector)) {
+            clickRuleSelectors(selectors, index + 1, 0, gen);
+            return;
+        }
+        String js = "(function(){var e=document.querySelector(" + org.json.JSONObject.quote(selector) + ");"
+                + "if(!e)return null;try{e.scrollIntoView({block:'center',inline:'center'});}catch(x){}"
+                + "var r=e.getBoundingClientRect(),s=window.getComputedStyle(e);"
+                + "if(!r||r.width<=0||r.height<=0)return null;"
+                + "if(s&&(s.display==='none'||s.visibility==='hidden'))return null;"
+                + "return [r.left+r.width/2,r.top+r.height/2,window.innerWidth,window.innerHeight];})()";
+        try {
+            mSysWebView.evaluateJavascript(js, value -> {
+                if (!sniffActive || gen != sniffPageGen || mSysWebView == null || !isAdded()) return;
+                if (value == null || "null".equals(value) || "[]".equals(value)) {
+                    if (attempt + 1 < SNIFF_CLICK_ATTEMPTS) {
+                        mHandler.postDelayed(() -> clickRuleSelectors(selectors, index, attempt + 1, gen),
+                                SNIFF_CLICK_RETRY_MS);
+                    }
+                    return;
+                }
+                try {
+                    org.json.JSONArray arr = new org.json.JSONArray(value);
+                    float vw = (float) arr.optDouble(2, 0);
+                    float vh = (float) arr.optDouble(3, 0);
+                    if (vw <= 0 || vh <= 0) return;
+                    // CSS 像素 → 控件坐标：页面可能被缩放，不能当 1:1
+                    float sx = (float) arr.optDouble(0, 0) * mSysWebView.getWidth() / vw;
+                    float sy = (float) arr.optDouble(1, 0) * mSysWebView.getHeight() / vh;
+                    LOG.i("规则点击 " + selector + " @(" + (int) sx + "," + (int) sy + ")");
+                    dispatchRuleTap(sx, sy);
+                } catch (Throwable th) {
+                    th.printStackTrace();
+                }
+                mHandler.postDelayed(() -> clickRuleSelectors(selectors, index + 1, 0, gen),
+                        SNIFF_CLICK_RETRY_MS);
+            });
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
+
+    /** 往嗅探 WebView 送一对 DOWN/UP，算一次正常点击 */
+    private void dispatchRuleTap(final float x, final float y) {
+        if (mSysWebView == null || !isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            if (mSysWebView == null) return;
+            try {
+                final long downTime = SystemClock.uptimeMillis();
+                MotionEvent down = MotionEvent.obtain(downTime, downTime,
+                        MotionEvent.ACTION_DOWN, x, y, 0);
+                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                mSysWebView.dispatchTouchEvent(down);
+                down.recycle();
+                mHandler.postDelayed(() -> {
+                    if (mSysWebView == null) return;
+                    try {
+                        MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(),
+                                MotionEvent.ACTION_UP, x, y, 0);
+                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                        mSysWebView.dispatchTouchEvent(up);
+                        up.recycle();
+                    } catch (Throwable th) {
+                        th.printStackTrace();
+                    }
+                }, SNIFF_CLICK_UP_MS);
+            } catch (Throwable th) {
+                th.printStackTrace();
+            }
+        });
     }
 
     /** 在嗅探页面上跑一段脚本；collect=true 时把读到的媒体地址交给播放器 */
@@ -1062,7 +1219,7 @@ public class PlayFragment extends BaseLazyFragment {
             String jx = info.optString("jx", "");
             String url = info.optString("url", "");
             String playUrl = info.optString("playUrl", "");
-            sb.append("parse=").append(parse.isEmpty() ? "未给(默认按1)" : parse);
+            sb.append("parse=").append(parse.isEmpty() ? "未给(按地址判断)" : parse);
             if (!jx.isEmpty()) sb.append(" jx=").append(jx);
             sb.append(" · url=");
             if (url.isEmpty()) {
@@ -1641,7 +1798,14 @@ public class PlayFragment extends BaseLazyFragment {
                 try {
                     progressKey = info.optString("proKey", null);
                     lastSpiderRaw = briefSpiderResult(info);
-                    boolean parse = info.optString("parse", "1").equals("1");
+                    // parse 缺省值的差异：老 TVBox 缺省按 1（一律走解析），Fongmi 缺省按 0（直接播爬虫给的地址）。
+                    // 按 1 会让「爬虫已经给出可播地址」的源白走一遍解析、最后开网页；
+                    // 按 0 又会让「爬虫给的是网页」的源白试一遍播放器。折中：缺省时看地址，
+                    // 一眼是网页（.html/.php…）才走解析，其余照 Fongmi 直接播
+                    String parseField = info.optString("parse", "");
+                    boolean parse = parseField.isEmpty()
+                            ? looksLikeWebPageUrl(info.optString("url", ""))
+                            : "1".equals(parseField);
                     boolean jx = info.optString("jx", "0").equals("1");
                     playSubtitle = info.optString("subt", /*"https://dash.akamaized.net/akamai/test/caption_test/ElephantsDream/ElephantsDream_en.vtt"*/"");
                     subtitleCacheKey = info.optString("subtKey", null);
@@ -2621,6 +2785,15 @@ public class PlayFragment extends BaseLazyFragment {
 
     boolean checkVideoFormat(String url) {
         try {
+            // 订阅规则里写了 regex/exclude 的，先按规则认（比看扩展名准，也能认出没有扩展名的流地址）。
+            // 顺序与 Fongmi 的 Sniffer.isVideoFormat 一致：exclude 命中即否，regex 命中即是，都没命中再走默认判断
+            SniffRule rule = sniffRule != null ? sniffRule : sniffRuleFor(webUrl);
+            if (rule != null) {
+                for (String one : rule.getExclude()) {
+                    if (!TextUtils.isEmpty(one) && url.contains(one)) return false;
+                }
+                if (rule.matchesMediaUrl(url)) return true;
+            }
             if (url.contains("url=http") || url.contains(".html")) {
                 return false;
             }
@@ -2821,6 +2994,11 @@ public class PlayFragment extends BaseLazyFragment {
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 3_000L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 6_500L);
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 11_000L);
+                // 订阅 rules 里给这个站配了 script/click 才动手：选择器由订阅作者写死，
+                // 不是我们猜位置。没有规则就什么都不点，交给用户自己点
+                sniffPageGen++;
+                sniffRule = sniffRuleFor(url);
+                applySniffRule();
             }
             String click = sourceBean.getClickSelector();
             LOG.i("onPageFinished url:" + url);

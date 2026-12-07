@@ -23,6 +23,8 @@ import com.github.tvbox.osc.util.JarDownloader;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.LocalProxy;
 import com.github.tvbox.osc.util.MD5;
+import com.github.tvbox.osc.util.SniffRule;
+import com.github.tvbox.osc.util.SniffRules;
 import com.github.tvbox.osc.util.VideoParseRuler;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -1428,8 +1430,19 @@ public class ApiConfig {
         //video parse rule for host
         if (infoJson.has("rules")) {
             VideoParseRuler.clearRule();
+            SniffRules.clear();
             for(JsonElement oneHostRule : infoJson.getAsJsonArray("rules")) {
                 JsonObject obj = (JsonObject) oneHostRule;
+                // 新格式（Fongmi/CatVod）：除了判断「算不算视频」，还能指定进页面后先跑哪段脚本、
+                // 点哪个元素。Fongmi 的嗅探之所以能点对播放按钮，靠的就是订阅里这条 click 选择器，
+                // 不是客户端瞎猜位置。没有这条规则时我们一个都不点。
+                SniffRule sniffRule = SniffRule.parse(obj);
+                if (sniffRule != null && sniffRule.hasAction()) {
+                    SniffRules.add(sniffRule);
+                    LOG.i("嗅探规则 " + sniffRule.getName()
+                            + " click=" + sniffRule.getClick().size()
+                            + " script=" + sniffRule.getScript().size());
+                }
                 if (obj.has("host")) {
                     String host = obj.get("host").getAsString();
                     if (obj.has("rule")) {
