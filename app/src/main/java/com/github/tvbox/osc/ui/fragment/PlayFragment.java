@@ -14,8 +14,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
+import android.os.SystemClock;
 import android.text.TextUtils;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -229,6 +232,9 @@ public class PlayFragment extends BaseLazyFragment {
                         break;
                     case MSG_SNIFF_COLLECT:
                         runSniffScript(SNIFF_COLLECT_JS, true);
+                        break;
+                    case MSG_SNIFF_TAP:
+                        sniffTapPlayer();
                         break;
                     case MSG_SNIFF_GIVEUP:
                         sniffGiveUpTask.run();
@@ -789,6 +795,8 @@ public class PlayFragment extends BaseLazyFragment {
         sniffInterceptCount = 0;
         sniffAdCount = 0;
         sniffFilterCount = 0;
+        sniffMediaSeen = false;
+        sniffTapCount = 0;
         sniffSuspects.clear();
         // 嗅探要真的加载页面（HTML+JS）。播放器那套 UA（okhttp/x）会被网页直接回绝、
         // 只给一个空壳，所以只要不是浏览器 UA 就换成桌面 Chrome（源站自己给了 webview 专用 UA 时保留）
@@ -830,9 +838,9 @@ public class PlayFragment extends BaseLazyFragment {
         @Override
         public void run() {
             if (!isAdded() || !sniffActive) return;
-            setTip("还没抓到播放地址：请在页面里点一下播放按钮（按返回键退出）", false, true);
+            setTip("还没抓到播放地址：请点一下播放窗口里的播放按钮（按返回键退出）", false, true);
             if (sniffHintView != null) {
-                sniffHintView.setText("请点一下页面里的播放按钮，抓到地址会自动开始播放 · 按返回键退出");
+                sniffHintView.setText("已自动点过播放窗口；若画面还停着，请点一下播放窗口里的播放按钮 · 按返回键退出");
             }
             mHandler.removeMessages(MSG_SNIFF_GIVEUP);
             mHandler.sendEmptyMessageDelayed(MSG_SNIFF_GIVEUP, SNIFF_GIVEUP_MS);
@@ -871,7 +879,7 @@ public class PlayFragment extends BaseLazyFragment {
             mSysWebView.setFocusableInTouchMode(true);
             mSysWebView.requestFocus();
             sniffWindowShown = true;
-            showSniffHint("正在网页嗅探：若页面里有播放按钮，请点一下");
+            showSniffHint("正在网页嗅探：会自动点一次播放窗口，没反应请手动点一下");
         });
     }
 
@@ -937,6 +945,7 @@ public class PlayFragment extends BaseLazyFragment {
                         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
                         mHandler.removeMessages(MSG_SNIFF_CLICK);
                         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_TAP);
                         mHandler.removeMessages(MSG_SNIFF_GIVEUP);
                         hideSniffWindow();
                         stopLoadWebView(false);
@@ -950,6 +959,89 @@ public class PlayFragment extends BaseLazyFragment {
         } catch (Throwable th) {
             th.printStackTrace();
         }
+    }
+
+    /**
+     * 在播放窗口中间真点一下。
+     *
+     * <p>为什么不能只靠脚本：网页播放器的「点这里播放」多半是画在播放器窗口里的
+     * （canvas 画的、自定义皮肤、或者嵌在跨域 iframe 里），DOM 里既没有对应元素，
+     * 脚本 dispatchEvent 出去的也不是可信手势，播放器会直接忽略。把 ACTION_DOWN/UP
+     * 按坐标喂给 WebView，走的就是它自己的触摸处理，播放器认这一下。</p>
+     */
+    private void sniffTapPlayer() {
+        if (!sniffActive || sniffMediaSeen || mSysWebView == null || !isAdded()) return;
+        if (sniffTapCount >= SNIFF_TAP_LIMIT) return;
+        try {
+            mSysWebView.evaluateJavascript(SNIFF_TAP_PROBE_JS, value -> {
+                if (!sniffActive || sniffMediaSeen || mSysWebView == null || !isAdded()) return;
+                if (TextUtils.isEmpty(value) || "null".equals(value)) return;
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(value);
+                    if (o.optBoolean("playing", false)) return;
+                    int vw = o.optInt("vw", 0);
+                    int vh = o.optInt("vh", 0);
+                    if (vw <= 0 || vh <= 0) return;
+                    int cssX, cssY;
+                    String tag;
+                    if (o.has("x")) {
+                        cssX = o.optInt("x", vw / 2);
+                        cssY = o.optInt("y", vh / 2);
+                        tag = o.optString("tag", "?") + " " + o.optInt("w") + "x" + o.optInt("h");
+                    } else {
+                        // 一个候选都没找到（整页只有一张图/一个广告壳）：点页面正中，
+                        // 这类站点的播放器基本都铺在页面中间
+                        cssX = vw / 2;
+                        cssY = vh / 2;
+                        tag = "page-center";
+                    }
+                    // CSS 像素 → WebView 视图坐标：页面可能被缩放（viewport 宽度≠控件宽度）
+                    float sx = cssX * (mSysWebView.getWidth() / (float) vw);
+                    float sy = cssY * (mSysWebView.getHeight() / (float) vh);
+                    sniffTapCount++;
+                    LOG.i("网页嗅探坐标点击 #" + sniffTapCount + " " + tag
+                            + " @(" + (int) sx + "," + (int) sy + ")");
+                    dispatchSniffTap(sx, sy);
+                } catch (Throwable th) {
+                    th.printStackTrace();
+                }
+            });
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
+
+    /** 往 WebView 送一对 DOWN/UP（间隔 80ms，算一次正常点击），随后再读一次地址 */
+    private void dispatchSniffTap(final float x, final float y) {
+        if (mSysWebView == null || !isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            if (mSysWebView == null) return;
+            try {
+                final long downTime = SystemClock.uptimeMillis();
+                MotionEvent down = MotionEvent.obtain(downTime, downTime,
+                        MotionEvent.ACTION_DOWN, x, y, 0);
+                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                mSysWebView.dispatchTouchEvent(down);
+                down.recycle();
+                mHandler.postDelayed(() -> {
+                    if (mSysWebView == null) return;
+                    try {
+                        long upTime = SystemClock.uptimeMillis();
+                        MotionEvent up = MotionEvent.obtain(downTime, upTime,
+                                MotionEvent.ACTION_UP, x, y, 0);
+                        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                        mSysWebView.dispatchTouchEvent(up);
+                        up.recycle();
+                    } catch (Throwable th) {
+                        th.printStackTrace();
+                    }
+                }, 80L);
+                // 点完 1.2 秒再读一次：hls.js 这类播放器点下去才创建 video
+                if (sniffActive) mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 1_200L);
+            } catch (Throwable th) {
+                th.printStackTrace();
+            }
+        });
     }
 
     /** 页面里取到的地址是不是媒体文件（blob:/data: 已在脚本里过滤） */
@@ -989,6 +1081,8 @@ public class PlayFragment extends BaseLazyFragment {
         boolean media = lower.contains(".ts") || lower.contains(".m4s") || lower.contains(".mpd")
                 || lower.contains("mime=video") || lower.contains("type=video");
         if (!media) return;
+        // 有分片请求就说明播放器已经在拉流了，再点会把它点暂停
+        sniffMediaSeen = true;
         String show = url.length() > 90 ? url.substring(0, 90) + "…" : url;
         sniffSuspects.add(show);
     }
@@ -1690,6 +1784,7 @@ public class PlayFragment extends BaseLazyFragment {
                     mHandler.removeMessages(MSG_SNIFF_GIVEUP);
                     mHandler.removeMessages(MSG_SNIFF_CLICK);
                     mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                    mHandler.removeMessages(MSG_SNIFF_TAP);
                     hideSniffWindow();
                     stopLoadWebView(false);
                     setTip("播放失败，点此查看详情", false, true);
@@ -1807,6 +1902,17 @@ public class PlayFragment extends BaseLazyFragment {
     private static final int MSG_SNIFF_COLLECT = 103;
     /** 20 秒没抓到只是提示用户手动点；再给这么久还没抓到才真的放弃 */
     private static final int MSG_SNIFF_GIVEUP = 104;
+    /**
+     * 在播放窗口里真点一下（坐标级触摸）。
+     *
+     * <p>「点一下播放按钮」这个按钮不在页面 DOM 里，而是画在网页自己的播放器窗口上
+     * （canvas / 播放器外壳 / 跨域 iframe 里的自定义控件）。脚本 {@code dispatchEvent}
+     * 既选不中它，也不是可信手势，播放器一律当没点。只有把触摸事件按坐标喂给 WebView
+     * 才算「真点了」。</p>
+     */
+    private static final int MSG_SNIFF_TAP = 105;
+    /** 自动点播放最多点几次：点多了会把已经放起来的视频点暂停 */
+    private static final int SNIFF_TAP_LIMIT = 5;
     private static final long SNIFF_GIVEUP_MS = 90_000L;
     /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
     private static final long SNIFF_TIMEOUT_MS = 20_000L;
@@ -1826,16 +1932,59 @@ public class PlayFragment extends BaseLazyFragment {
     private int sniffInterceptCount = 0;
     private int sniffAdCount = 0;
     private int sniffFilterCount = 0;
+    /** 已经拦到媒体请求（含 .ts/.m4s 分片）：说明页面已经在放视频了，别再点 */
+    private boolean sniffMediaSeen = false;
+    /** 已经自动点了几次播放窗口 */
+    private int sniffTapCount = 0;
     /** 像媒体但没被判定成可播的地址（.ts 分片、.m4s 等），嗅探失败时列出来 */
     private final ArrayList<String> sniffSuspects = new ArrayList<>();
+
+    /**
+     * 在页面里找播放器窗口的中心点，把坐标交给 Java 去做真实触摸。
+     *
+     * <p>按优先级挑：video → canvas → 播放器外壳（.video-js/.jwplayer/.dplayer…）→ iframe。
+     * 跨域 iframe 读不到里面的 DOM，但外壳的矩形是知道的，点它中心一样能命中里面的播放按钮。
+     * 同时回报 window.innerWidth/Height，供 Java 把 CSS 坐标换算成屏幕坐标。</p>
+     */
+    private static final String SNIFF_TAP_PROBE_JS =
+            "(function(){var best=null;"
+            + "function vis(e){try{var r=e.getBoundingClientRect();"
+            + "if(!r||r.width<60||r.height<40)return false;var s=window.getComputedStyle(e);"
+            + "if(s&&(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity)===0))return false;"
+            + "return r.top<window.innerHeight&&r.bottom>0;}catch(x){return false;}}"
+            + "function take(e,ox,oy,pri){if(!vis(e))return;var r=e.getBoundingClientRect();"
+            + "var a=r.width*r.height;if(!best||pri<best.pri||(pri===best.pri&&a>best.area)){"
+            + "best={pri:pri,area:a,x:ox+r.left+r.width/2,y:oy+r.top+r.height/2,"
+            + "w:Math.round(r.width),h:Math.round(r.height),tag:e.tagName.toLowerCase()};}}"
+            + "function scan(doc,ox,oy,depth){if(!doc||depth>3)return;var i,list;"
+            + "list=doc.querySelectorAll('video');for(i=0;i<list.length;i++)take(list[i],ox,oy,0);"
+            + "list=doc.querySelectorAll('canvas');for(i=0;i<list.length;i++)take(list[i],ox,oy,1);"
+            + "list=doc.querySelectorAll('.video-js,.jwplayer,.dplayer,.artplayer,.plyr,#player,#playBox,"
+            + "[id*=player],[class*=player],[id*=video],[class*=video]');"
+            + "for(i=0;i<list.length;i++)take(list[i],ox,oy,2);"
+            + "list=doc.querySelectorAll('iframe');for(i=0;i<list.length;i++){var f=list[i];"
+            + "take(f,ox,oy,3);try{var r=f.getBoundingClientRect();var d=f.contentDocument;"
+            + "if(d)scan(d,ox+r.left,oy+r.top,depth+1);}catch(x){}}}"
+            + "try{scan(document,0,0,0);}catch(x){}"
+            + "var playing=false;try{var vs=document.querySelectorAll('video');"
+            + "for(var j=0;j<vs.length;j++){var v=vs[j];"
+            + "if(!v.paused&&v.currentTime>0&&v.readyState>2){playing=true;break;}}}catch(x){}"
+            + "var out={vw:window.innerWidth||document.documentElement.clientWidth||360,"
+            + "vh:window.innerHeight||document.documentElement.clientHeight||640,playing:playing};"
+            + "if(best){out.x=Math.round(best.x);out.y=Math.round(best.y);out.w=best.w;out.h=best.h;out.tag=best.tag;}"
+            + "return out;})()";
 
     /** 从页面里读 video 的当前地址：hls.js/jwplayer 这类播放器会把真实源挂在 video 或全局对象上 */
     private static final String SNIFF_COLLECT_JS =
             "(function(){var out=[];function push(u){if(u&&typeof u==='string'&&u.indexOf('blob:')!==0"
             + "&&u.indexOf('data:')!==0&&out.indexOf(u)<0)out.push(u);}"
-            + "try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];"
+            + "function scan(doc,depth){if(!doc||depth>3)return;"
+            + "try{var vs=doc.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];"
             + "push(v.currentSrc);push(v.src);var ss=v.querySelectorAll('source');"
-            + "for(var j=0;j<ss.length;j++)push(ss[j].src);}"
+            + "for(var j=0;j<ss.length;j++)push(ss[j].src);}}catch(e){}"
+            + "try{var fs=doc.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){"
+            + "try{var d=fs[i].contentDocument;if(d)scan(d,depth+1);}catch(e){}}}catch(e){}}"
+            + "try{scan(document,0);"
             + "if(window.jwplayer){try{var p=window.jwplayer();var it=p&&p.getPlaylistItem&&p.getPlaylistItem();"
             + "if(it)push(it.file);}catch(e){}}"
             + "if(window.videojs&&window.videojs.getPlayers){try{var pls=window.videojs.getPlayers();"
@@ -1849,14 +1998,19 @@ public class PlayFragment extends BaseLazyFragment {
             + "'#play','#player-play','[class*=\"play-btn\"]','[class*=\"playbtn\"]',"
             + "'[class*=\"play-icon\"]','[class*=\"big-play\"]','[aria-label*=\"lay\"]',"
             + "'[title*=\"lay\"]','.video-js','video'];"
-            + "for(var i=0;i<sel.length;i++){var list=document.querySelectorAll(sel[i]);"
+            + "function scan(doc,depth){if(!doc||depth>3)return;"
+            + "for(var i=0;i<sel.length;i++){var list=doc.querySelectorAll(sel[i]);"
             + "for(var j=0;j<list.length;j++){var b=list[j];"
             + "try{for(var k=0;k<evts.length;k++){b.dispatchEvent(new MouseEvent(evts[k],"
             + "{bubbles:true,cancelable:true,view:window}));}done.push(sel[i]);}catch(e){}}"
-            + "if(done.length>0)break;}"
-            + "var v=document.querySelector('video');if(v){try{v.muted=true;v.play();"
+            + "if(done.length>0)return;}"
+            + "try{var fs=doc.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){"
+            + "try{var d=fs[i].contentDocument;if(d)scan(d,depth+1);}catch(e){}}}catch(e){}}"
+            + "try{scan(document,0);}catch(e){}"
+            + "var v=document.querySelector('video');if(v){try{if(v.paused){v.muted=true;v.play();}"
             + "done.push('video.play');}catch(e){}}"
             + "return done;})()";
+
     /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
@@ -2097,6 +2251,7 @@ public class PlayFragment extends BaseLazyFragment {
         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
         mHandler.removeMessages(MSG_SNIFF_CLICK);
         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+        mHandler.removeMessages(MSG_SNIFF_TAP);
         mHandler.removeMessages(MSG_SNIFF_GIVEUP);
         sniffActive = false;
         stopLoadWebView(false);
@@ -2760,9 +2915,15 @@ public class PlayFragment extends BaseLazyFragment {
                 mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 11_000L);
                 // 点播放只在第一次加载时做，避免每次页面变化都乱点
                 if (firstLoad) {
+                    // 两条路一起上：脚本点能命中的是标准控件（video.js 等），
+                    // 坐标点负责「按钮画在播放器窗口里、DOM 里根本选不到」的那些站点
                     mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 1_500L);
                     mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 4_500L);
                     mHandler.sendEmptyMessageDelayed(MSG_SNIFF_CLICK, 9_000L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_TAP, 1_200L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_TAP, 3_000L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_TAP, 6_000L);
+                    mHandler.sendEmptyMessageDelayed(MSG_SNIFF_TAP, 10_000L);
                 }
             }
             String click = sourceBean.getClickSelector();
@@ -2809,6 +2970,7 @@ public class PlayFragment extends BaseLazyFragment {
             if (ad && sniffActive) sniffAdCount++;
             if (!ad) {
                 if (checkVideoFormat(url)) {
+                    sniffMediaSeen = true;
                     loadFoundVideoUrls.add(url);
                     loadFoundVideoUrlsHeader.put(url, headers);
                     LOG.i("loadFoundVideoUrl:" + url);
@@ -2819,6 +2981,7 @@ public class PlayFragment extends BaseLazyFragment {
                         mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
                         mHandler.removeMessages(MSG_SNIFF_CLICK);
                         mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_TAP);
                         mHandler.removeMessages(MSG_SNIFF_GIVEUP);
                         sniffActive = false;
                         hideSniffWindow();
