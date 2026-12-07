@@ -31,6 +31,7 @@
 - `DslTabLayout.currentItemIndex` 重建期是 -1 → 取当前 tab 兜底读 `ViewPager.currentItem`，`onBackPressed` 用 `getOrNull()`。
 - 异步回调判 `isFinishing()||isDestroyed()`；Android14+ 动态广播需 EXPORTED，PendingIntent 需 IMMUTABLE。
 - **内置 Python 运行时（assets/python-native）解压戳记已含 versionCode**：改 `android_runner.py`/`site-packages.zip` 必须升版本号才生效（2.54.2 前戳记只有手写常量，导致几版修复空转）。出包后用 `unzip -p apk assets/python-native/android_runner.py | grep` 校验再交付。
+- **Python 爬虫是可选插件，默认关闭**（`HawkConfig.PY_ENABLED`，默认 false）：`PyLoader.isEnabled()` 关着时 `getSpider` 返 SpiderNull、`proxyInvoke` 返 null、运行时不解压；设置页 `switchPyEnabled` 开关。别再默认打开。
 - 搜索热词：腾讯 hot_search **已下线** → 内置 `arrays.xml` 兜底 + 豆瓣 `j/search_subjects` 增强。
 
 ## 用户偏好
