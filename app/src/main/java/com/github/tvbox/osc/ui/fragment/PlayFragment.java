@@ -1204,6 +1204,9 @@ public class PlayFragment extends BaseLazyFragment {
         StringBuilder sb = new StringBuilder();
         // 第一行永远是「跑的是哪个包」：排查时最常见的乌龙就是设备上还装着旧版
         sb.append("版本：").append(appVersionLine()).append("\n");
+        sb.append("播放参数：flag=").append(TextUtils.isEmpty(lastPlayFlag) ? "空" : lastPlayFlag)
+                .append(" · id=").append(TextUtils.isEmpty(lastPlayId) ? "空（没拿到这一集的地址）" : lastPlayId)
+                .append("\n");
         if (!TextUtils.isEmpty(lastSpiderRaw) && (detail == null || !detail.contains("爬虫返回："))) {
             sb.append(sourceKindText()).append("\n爬虫返回：").append(lastSpiderRaw).append("\n\n");
         }
@@ -2361,10 +2364,16 @@ public class PlayFragment extends BaseLazyFragment {
             mController.showParse(false);
             return;
         }
+        lastPlayFlag = mVodInfo.playFlag;
+        lastPlayId = vs.url;
         sourceViewModel.getPlay(sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
     }
 
     private String playSubtitle;
+    /** 本次播放交给爬虫的参数：flag（线路名）+ id（那一集的地址/标识）。
+     *  爬虫返回站点根地址、又没有任何异常时，八成就出在这里 —— id 是空的，脚本拼出来的就是 self.host。 */
+    private String lastPlayFlag;
+    private String lastPlayId;
     private String subtitleCacheKey;
     private String progressKey;
     private String parseFlag;

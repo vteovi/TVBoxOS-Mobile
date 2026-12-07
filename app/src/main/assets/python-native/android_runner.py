@@ -69,6 +69,10 @@ def _note_out(text):
         line = str(text).strip()
         if line:
             with _DIAG_LOCK:
+                # 连续重复的行只留一条：urllib3 的 InsecureRequestWarning 一次连接刷一遍，
+                # 会把脚本真正 print 的内容挤出诊断窗口
+                if _OUT_LOG and _OUT_LOG[-1] == line[:400]:
+                    return
                 _OUT_LOG.append(line[:400])
     except Exception:
         pass
@@ -119,6 +123,20 @@ def _diagnostics_json():
         return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+def _install_quiet_warnings():
+    """蜘蛛基本都用 verify=False 请求盗版站，警告会把诊断输出刷满，这里统一静音。"""
+    try:
+        import warnings
+        try:
+            from urllib3.exceptions import InsecureRequestWarning
+            warnings.filterwarnings("ignore", category=InsecureRequestWarning)
+        except Exception:
+            pass
+        warnings.filterwarnings("ignore")
+    except Exception:
+        pass
 
 
 def _install_urllib_capture():
@@ -859,6 +877,7 @@ def _ensure_shims():
         _install_crypto_shim()
         _install_lxml_and_bs4_shims()
         _install_spider_base_shims()
+        _install_quiet_warnings()
         _harden_requests_library()
         _install_urllib_capture()
         _install_output_capture()
