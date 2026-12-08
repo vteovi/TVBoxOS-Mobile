@@ -11,6 +11,19 @@ static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_initialized = 0;
 static PyObject *g_runner_mod = NULL;
 
+/*
+ * Python -> Java 的 HTTP 通道。
+ *
+ * Python 侧 _tvbox_net.request(json_bytes) 会走到 py_http_request()，
+ * 由这里 CallStaticObjectMethod 调回 NativePythonEngine.nativeHttpBridge()，
+ * 真正的网络请求在 Java 侧用 OkHttp 发出（与 App 相同的 TLS/UA/Cookie/DoH）。
+ * 目的是让 .py 爬虫不再用 Python 自带的 requests + OpenSSL 直连目标站 ——
+ * 那套 TLS 指纹很容易被识别成爬虫，也不吃 App 的 UA/证书/DNS 配置。
+ */
+static JavaVM *g_vm = NULL;
+static jclass g_engine_cls = NULL;
+static jmethodID g_http_mid = NULL;
+
 static int jni_clear_if_exception(JNIEnv *env) {
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -154,6 +167,110 @@ static int append_wide_path(PyConfig *config, const char *utf8_path) {
     return PyStatus_Exception(st) ? -1 : 0;
 }
 
+static int bridge_attach(JNIEnv **out_env, int *out_attached) {
+    *out_env = NULL;
+    *out_attached = 0;
+    if (g_vm == NULL) return -1;
+    JNIEnv *env = NULL;
+    jint rc = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+        if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return -1;
+        *out_attached = 1;
+    } else if (rc != JNI_OK) {
+        return -1;
+    }
+    *out_env = env;
+    return 0;
+}
+
+/* _tvbox_net.request(bytes) -> bytes；入参/出参都是 JSON，真正的请求在 Java 侧。 */
+static PyObject *py_http_request(PyObject *self, PyObject *args) {
+    Py_buffer view;
+    JNIEnv *env = NULL;
+    int attached = 0;
+    jbyteArray in_arr = NULL;
+    jbyteArray out_arr = NULL;
+    PyObject *result = NULL;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "y*", &view)) return NULL;
+    if (g_engine_cls == NULL || g_http_mid == NULL) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_RuntimeError, "Java HTTP bridge is not ready");
+        return NULL;
+    }
+    if (bridge_attach(&env, &attached) != 0) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_RuntimeError, "cannot attach to Java VM");
+        return NULL;
+    }
+    in_arr = (*env)->NewByteArray(env, (jsize)view.len);
+    if (in_arr != NULL && view.len > 0) {
+        (*env)->SetByteArrayRegion(env, in_arr, 0, (jsize)view.len, (const jbyte *)view.buf);
+    }
+    PyBuffer_Release(&view);
+    if (in_arr == NULL || jni_clear_if_exception(env)) {
+        if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+        return PyErr_NoMemory();
+    }
+    /* OkHttp 是阻塞调用，放掉 GIL 让别的 Python 线程继续跑 */
+    Py_BEGIN_ALLOW_THREADS
+    out_arr = (jbyteArray)(*env)->CallStaticObjectMethod(env, g_engine_cls, g_http_mid, in_arr);
+    Py_END_ALLOW_THREADS
+
+    if (jni_clear_if_exception(env) || out_arr == NULL) {
+        (*env)->DeleteLocalRef(env, in_arr);
+        if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+        PyErr_SetString(PyExc_RuntimeError, "Java HTTP bridge call failed");
+        return NULL;
+    }
+    {
+        jsize len = (*env)->GetArrayLength(env, out_arr);
+        if (jni_clear_if_exception(env) || len < 0) len = 0;
+        char *buf = (char *)malloc((size_t)len + 1);
+        if (buf == NULL) {
+            (*env)->DeleteLocalRef(env, out_arr);
+            (*env)->DeleteLocalRef(env, in_arr);
+            if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+            return PyErr_NoMemory();
+        }
+        if (len > 0) {
+            (*env)->GetByteArrayRegion(env, out_arr, 0, len, (jbyte *)buf);
+            jni_clear_if_exception(env);
+        }
+        result = PyBytes_FromStringAndSize(buf, (Py_ssize_t)len);
+        free(buf);
+    }
+    (*env)->DeleteLocalRef(env, out_arr);
+    (*env)->DeleteLocalRef(env, in_arr);
+    if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+    return result;
+}
+
+static PyMethodDef g_net_methods[] = {
+    {"request", py_http_request, METH_VARARGS,
+     "Send an HTTP request through the Java/OkHttp bridge. Arguments and result are JSON bytes."},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef g_net_module = {
+    PyModuleDef_HEAD_INIT, "_tvbox_net", "Java network bridge for Python spiders", -1,
+    g_net_methods, NULL, NULL, NULL, NULL
+};
+
+/* 注册到 sys.modules，Python 侧 import _tvbox_net 即可（失败就回落 requests 原生） */
+static int register_net_module(void) {
+    PyObject *existing = PyDict_GetItemString(PyImport_GetModuleDict(), "_tvbox_net");
+    if (existing != NULL) return 0;
+    PyObject *mod = PyModule_Create(&g_net_module);
+    if (mod == NULL) return -1;
+    if (PyDict_SetItemString(PyImport_GetModuleDict(), "_tvbox_net", mod) != 0) {
+        Py_DECREF(mod);
+        return -1;
+    }
+    Py_DECREF(mod);
+    return 0;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_github_tvbox_osc_util_py_NativePythonEngine_nativeInit(
         JNIEnv *env,
@@ -164,7 +281,15 @@ Java_com_github_tvbox_osc_util_py_NativePythonEngine_nativeInit(
         jbyteArray siteDir,
         jbyteArray runnerDir,
         jbyteArray cacertPath) {
-    (void)cls;
+    if ((*env)->GetJavaVM(env, &g_vm) == JNI_OK) {
+        if (g_engine_cls == NULL) {
+            g_engine_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+        }
+        if (g_http_mid == NULL) {
+            g_http_mid = (*env)->GetStaticMethodID(env, cls, "nativeHttpBridge", "([B)[B");
+        }
+        jni_clear_if_exception(env);
+    }
     pthread_mutex_lock(&g_init_lock);
     if (g_initialized) {
         pthread_mutex_unlock(&g_init_lock);
@@ -224,6 +349,8 @@ Java_com_github_tvbox_osc_util_py_NativePythonEngine_nativeInit(
                         Py_XDECREF(p_cacert);
                     }
                     Py_XDECREF(cfg_fn);
+                    PyErr_Clear();
+                    register_net_module();
                     PyErr_Clear();
                     g_initialized = 1;
                     PyEval_SaveThread();

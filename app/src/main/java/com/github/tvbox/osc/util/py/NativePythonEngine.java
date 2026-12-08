@@ -3,11 +3,16 @@ package com.github.tvbox.osc.util.py;
 import android.content.Context;
 import android.os.Build;
 import android.os.Process;
+import android.text.TextUtils;
+import android.util.Base64;
 
 import com.github.tvbox.osc.util.LOG;
+import com.github.tvbox.osc.api.ApiConfig;
+import com.github.tvbox.osc.util.OkGoHelper;
 import com.github.tvbox.osc.util.UA;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -18,12 +23,16 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 import okhttp3.OkHttpClient;
+import okhttp3.MediaType;
+import okhttp3.RequestBody;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
@@ -68,6 +77,116 @@ public final class NativePythonEngine {
     private static native byte[] nativeProxy(byte[] siteKey, byte[] paramsJson);
 
     private static native void nativeRelease(byte[] siteKey);
+
+    /** 单次 HTTP 响应体的上限：超过就报错，避免把几十 MB 的页面读进堆里 */
+    private static final int MAX_HTTP_BODY = 16 * 1024 * 1024;
+
+    /**
+     * Python 侧 {@code _tvbox_net.request()} 的回调入口（由 libtvbox_python.so 用
+     * CallStaticObjectMethod 调进来，见 python_bridge.c）。
+     *
+     * <p>入参/出参都是 JSON：
+     * {@code {"m":"GET","u":"https://…","h":{…},"b":"<base64 body>","t":20,"r":true}}
+     * → {@code {"s":200,"u":"<final url>","h":{…},"b":"<base64 body>"}}，失败给 {@code {"e":"…"}}。</p>
+     *
+     * <p>这样 .py 爬虫的请求走的是 App 自己的 OkHttp（UA / 证书 / DoH / Cookie 与
+     * jar、js 爬虫完全一致），不再用 Python 的 requests + OpenSSL 直连 —— 那套
+     * TLS 指纹和 UA 很容易被站点判定成爬虫。</p>
+     */
+    static byte[] nativeHttpBridge(byte[] requestJson) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject in = new JSONObject(new String(requestJson, StandardCharsets.UTF_8));
+            String method = in.optString("m", "GET").toUpperCase(Locale.ROOT);
+            String url = in.optString("u", "");
+            if (TextUtils.isEmpty(url)) throw new IOException("empty url");
+            int timeout = Math.max(5, in.optInt("t", 20));
+            boolean follow = in.optBoolean("r", true);
+
+            Request.Builder rb = new Request.Builder().url(url);
+            String contentType = null;
+            boolean hasUserAgent = false;
+            JSONObject headers = in.optJSONObject("h");
+            if (headers != null) {
+                for (Iterator<String> it = headers.keys(); it.hasNext(); ) {
+                    String name = it.next();
+                    String value = headers.optString(name, "");
+                    if (TextUtils.isEmpty(value)) continue;
+                    if ("content-type".equalsIgnoreCase(name)) contentType = value;
+                    if ("user-agent".equalsIgnoreCase(name)) hasUserAgent = true;
+                    try {
+                        rb.addHeader(name, value);
+                    } catch (Throwable ignored) {
+                        // 非法 header 名/值（脚本里偶尔出现）跳过，别让整个请求失败
+                    }
+                }
+            }
+
+            if (!hasUserAgent) {
+                try {
+                    rb.addHeader("User-Agent", ApiConfig.apiUserAgent());
+                } catch (Throwable ignored) {
+                }
+            }
+
+            byte[] payload = null;
+            String bodyB64 = in.optString("b", "");
+            if (!TextUtils.isEmpty(bodyB64)) {
+                try {
+                    payload = Base64.decode(bodyB64, Base64.NO_WRAP);
+                } catch (Throwable ignored) {
+                }
+            }
+            // OkHttp 不允许 GET/HEAD 带 body（脚本里极少见），这种情况按无 body 发
+            if (payload != null && payload.length > 0
+                    && !"GET".equals(method) && !"HEAD".equals(method)) {
+                MediaType mt = MediaType.parse(
+                        TextUtils.isEmpty(contentType) ? "application/octet-stream" : contentType);
+                rb.method(method, RequestBody.create(mt, payload));
+            } else {
+                rb.method(method, null);
+            }
+
+            OkHttpClient base = OkGoHelper.getDefaultClient();
+            OkHttpClient client = (base == null ? new OkHttpClient() : base).newBuilder()
+                    .connectTimeout(timeout, TimeUnit.SECONDS)
+                    .readTimeout(timeout, TimeUnit.SECONDS)
+                    .followRedirects(follow)
+                    .followSslRedirects(follow)
+                    .build();
+
+            Response resp = client.newCall(rb.build()).execute();
+            try {
+                out.put("s", resp.code());
+                out.put("u", resp.request().url().toString());
+                JSONObject h = new JSONObject();
+                for (String name : resp.headers().names()) {
+                    List<String> values = resp.headers(name);
+                    h.put(name, values.size() == 1 ? values.get(0) : TextUtils.join("\n", values));
+                }
+                out.put("h", h);
+                ResponseBody body = resp.body();
+                if (body == null) {
+                    out.put("b", "");
+                } else {
+                    long len = body.contentLength();
+                    if (len > MAX_HTTP_BODY) throw new IOException("response too large: " + len);
+                    byte[] bytes = body.bytes();
+                    if (bytes.length > MAX_HTTP_BODY) throw new IOException("response too large");
+                    out.put("b", Base64.encodeToString(bytes, Base64.NO_WRAP));
+                }
+            } finally {
+                resp.close();
+            }
+        } catch (Throwable th) {
+            try {
+                String msg = th.getMessage();
+                out.put("e", th.getClass().getSimpleName() + (TextUtils.isEmpty(msg) ? "" : ": " + msg));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out.toString().getBytes(StandardCharsets.UTF_8);
+    }
 
     private NativePythonEngine() {
     }

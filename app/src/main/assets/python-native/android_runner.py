@@ -26,6 +26,14 @@ _DEFAULT_SOCKET_TIMEOUT = 12.0
 _DEFAULT_REQ_TIMEOUT = (8.0, 12.0)
 _THREAD_LOCAL_SESSIONS = threading.local()
 _NET_LOCK = threading.Lock()
+_JAVA_HTTP_READY = False  # JNI 桥 _tvbox_net 可用且未降级
+_tvbox_net = None  # JNI 注册的 _tvbox_net 模块（没注册就是 None）
+
+# 这些请求头交给 Java/OkHttp 自己决定，透传过去会破坏它的解压与连接复用
+_HOP_BY_HOP_HEADERS = frozenset({
+    "accept-encoding", "connection", "host", "content-length", "transfer-encoding",
+    "upgrade", "proxy-connection", "keep-alive", "te", "trailer",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +260,210 @@ def _harden_requests_library():
 
             _pooled_api_request._mm_pooled = True
             requests.api.request = _pooled_api_request
-            requests.request = _pooled_api_request
+            requests.request = _pooled_api_request
+
+        _install_java_http_bridge()
+
+
+# ---------------------------------------------------------------------------
+# Java OkHttp 网络桥（对齐 Fongmi 的 runtime/net.py）
+#
+# 原来 .py 脚本用 requests + Python 自带 OpenSSL 直连目标站：TLS 指纹、UA、
+# 证书链、DoH 都和 App 里 jar/js 爬虫不一致，很多站直接回空页或验证页。
+# 这里把 requests 的 HTTPAdapter.send 换成走 JNI 桥 _tvbox_net → Java OkHttp，
+# 真正发请求的是 App 自己的网络栈。桥不可用/出错时自动回落到原生 requests。
+# ---------------------------------------------------------------------------
+class _OriginalResponse:
+    """extract_cookies_to_jar 需要的 _original_response.msg（email.message.Message）。"""
+
+    def __init__(self, headers):
+        import email.message
+
+        msg = email.message.Message()
+        for name, value in (headers or {}).items():
+            for one in str(value).split("\n"):
+                msg[name] = one
+        self.msg = msg
+
+
+class _BridgeRaw:
+    """假的 urllib3 response：既能 read/stream，也带 _original_response 供 Cookie 提取。"""
+
+    def __init__(self, content, headers):
+        import io as _io
+
+        self._buf = _io.BytesIO(content or b"")
+        self._original_response = _OriginalResponse(headers)
+
+    def read(self, *args, **kwargs):
+        return self._buf.read(*args, **kwargs)
+
+    def stream(self, chunk_size=65536, decode_content=True):
+        while True:
+            chunk = self._buf.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self):
+        try:
+            self._buf.close()
+        except Exception:
+            pass
+
+    def release_conn(self):
+        pass
+
+
+def _java_http_send(request, stream=False, timeout=None):
+    """把 PreparedRequest 交给 Java OkHttp，返回一个 requests.Response。"""
+    import requests
+    import requests.structures
+    import requests.utils
+
+    headers = {}
+    for name, value in request.headers.items():
+        if value is None:
+            continue
+        lower = name.lower()
+        # 逐跳 / 由 OkHttp 自己决定的头不能透传：
+        # accept-encoding 一旦手动设了，OkHttp 就不会透明解压 gzip/br，
+        # 拿回来的是压缩字节流，脚本当文本解析必然乱码
+        if lower in _HOP_BY_HOP_HEADERS:
+            continue
+        text = str(value)
+        # requests 默认会塞 python-requests/x.y：交给 Java 侧换成 App 的 UA
+        if lower == "user-agent" and text.lower().startswith(("python-requests", "python-urllib")):
+            continue
+        headers[str(name)] = text
+
+    body = request.body
+    body_b64 = ""
+    if body is not None:
+        try:
+            if isinstance(body, (bytes, bytearray)):
+                raw_body = bytes(body)
+            elif isinstance(body, str):
+                raw_body = body.encode("utf-8")
+            elif hasattr(body, "read"):
+                raw_body = body.read()
+                if isinstance(raw_body, str):
+                    raw_body = raw_body.encode("utf-8")
+            else:
+                raw_body = str(body).encode("utf-8")
+            body_b64 = base64.b64encode(raw_body).decode("ascii")
+        except Exception:
+            body_b64 = ""
+
+    seconds = 20
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        seconds = int(timeout)
+    elif isinstance(timeout, tuple) and timeout:
+        nums = [t for t in timeout if isinstance(t, (int, float)) and t > 0]
+        if nums:
+            seconds = int(max(nums))
+
+    payload = {
+        "m": (request.method or "GET").upper(),
+        "u": request.url,
+        "h": headers,
+        "b": body_b64,
+        "t": seconds,
+        "r": bool(getattr(request, "_tvbox_allow_redirects", True)),
+    }
+    if _tvbox_net is None:
+        raise IOError("bridge not ready")
+    raw = _tvbox_net.request(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise IOError("bad bridge response")
+    if data.get("e"):
+        raise IOError(str(data.get("e")))
+
+    try:
+        content = base64.b64decode(data.get("b") or "")
+    except Exception:
+        content = b""
+
+    resp = requests.Response()
+    resp.status_code = int(data.get("s") or 0)
+    resp.url = data.get("u") or request.url
+    resp.headers = requests.structures.CaseInsensitiveDict(data.get("h") or {})
+    resp._content = content
+    resp._content_consumed = True
+    resp.encoding = requests.utils.get_encoding_from_headers(resp.headers)
+    resp.request = request
+    resp.history = []
+    resp.raw = _BridgeRaw(content, data.get("h") or {})
+    try:
+        resp.reason = requests.status_codes._codes.get(resp.status_code, [""])[0].replace("_", " ").title()
+    except Exception:
+        pass
+    return resp
+
+
+def _install_java_http_bridge():
+    """把 requests 的所有请求切到 Java OkHttp；桥不可用就保持原样。"""
+    global _JAVA_HTTP_READY, _tvbox_net
+    try:
+        import _tvbox_net as _net_module
+    except Exception:
+        _JAVA_HTTP_READY = False
+        return False
+    _tvbox_net = _net_module
+    try:
+        import requests
+        import requests.adapters
+        import requests.exceptions
+    except Exception:
+        _JAVA_HTTP_READY = False
+        return False
+
+    adapter_cls = requests.adapters.HTTPAdapter
+    if getattr(adapter_cls.send, "_tvbox_java", False):
+        _JAVA_HTTP_READY = True
+        return True
+
+    original_send = adapter_cls.send
+    original_session_send = requests.Session.send
+
+    def _patched_session_send(self, request, **kwargs):
+        # allow_redirects 在 adapter 层拿不到，先记在 PreparedRequest 上
+        try:
+            request._tvbox_allow_redirects = bool(kwargs.get("allow_redirects", True))
+        except Exception:
+            pass
+        return original_session_send(self, request, **kwargs)
+
+    def _patched_send(self, request, stream=False, timeout=None, verify=True,
+                      cert=None, proxies=None):
+        global _JAVA_HTTP_READY
+        if not _JAVA_HTTP_READY:
+            return original_send(self, request, stream=stream, timeout=timeout,
+                                 verify=verify, cert=cert, proxies=proxies)
+        try:
+            return _java_http_send(request, stream=stream, timeout=timeout)
+        except Exception as exc:
+            message = str(exc)
+            lowered = message.lower()
+            # 桥本身坏了（模块没注册/线程 attach 失败）：永久回落，别让所有源跟着挂
+            if "bridge" in lowered or "not ready" in lowered or "attach" in lowered:
+                _JAVA_HTTP_READY = False
+                _note_exc("java http bridge disabled: %s" % message, "HTTPAdapter.send")
+                return original_send(self, request, stream=stream, timeout=timeout,
+                                     verify=verify, cert=cert, proxies=proxies)
+            if "timeout" in lowered or "timed out" in lowered:
+                raise requests.exceptions.Timeout(message, request=request)
+            raise requests.exceptions.ConnectionError(message, request=request)
+
+    _patched_send._tvbox_java = True
+    adapter_cls.send = _patched_send
+    try:
+        requests.Session.send = _patched_session_send
+    except Exception:
+        pass
+    _JAVA_HTTP_READY = True
+    return True
 
 
 def configure_runtime(home_dir: str = "", cacert_path: str = "") -> None:
