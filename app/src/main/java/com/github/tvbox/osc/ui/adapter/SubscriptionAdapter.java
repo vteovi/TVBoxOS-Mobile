@@ -37,7 +37,6 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
     protected void convert(BaseViewHolder helper, Subscription item) {
         helper.setText(R.id.tv_name,item.getName())
         .setText(R.id.tv_url,item.getUrl())
-        .setChecked(R.id.cb,item.isChecked())
         .setVisible(R.id.iv_pushpin,item.isTop());
 
         // 卡片描边跟随「当前使用中的订阅」（背景是 selector，靠 selected 状态切换）

@@ -199,13 +199,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                                         item.name,
                                         "新的订阅名",
                                         { text ->
-                                            if (!TextUtils.isEmpty(text)) {
-                                                if (text.trim { it <= ' ' }.length > 8) {
-                                                    ToastUtils.showShort("不要过长,不方便记忆")
-                                                } else {
-                                                    item.name = text.trim { it <= ' ' }
-                                                    mSubscriptionAdapter.notifyItemChanged(position)
-                                                }
+                                            // 不限制字数：卡片里名称超长会自动省略号显示
+                                            val newName = text?.trim { it <= ' ' }
+                                            if (!newName.isNullOrEmpty()) {
+                                                item.name = newName
+                                                mSubscriptionAdapter.notifyItemChanged(position)
                                             }
                                         },
                                         null,
