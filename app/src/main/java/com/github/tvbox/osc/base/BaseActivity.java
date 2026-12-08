@@ -238,11 +238,30 @@ public abstract class BaseActivity extends AppCompatActivity implements CustomAd
      * 显示加载框
      */
     public void showLoadingDialog() {
-        if (loadingPopup == null) {
+        showLoadingDialog(null);
+    }
+
+    /**
+     * 带说明文字的加载框。
+     *
+     * <p>不写文字时用户只能看到一个转圈，不知道在等什么（比如添加订阅时其实是在
+     * 读取配置、判断它是单线路还是多仓，跟下载爬虫没关系）。</p>
+     */
+    public void showLoadingDialog(CharSequence title) {
+        if (title == null) {
+            if (loadingPopup == null) {
+                loadingPopup = new XPopup.Builder(this)
+                        .isLightNavigationBar(true)
+                        .hasShadowBg(false)
+                        .asLoading();
+            }
+        } else {
+            // 文字不同就重建，避免复用旧的提示
+            if (loadingPopup != null && loadingPopup.isShow()) loadingPopup.dismiss();
             loadingPopup = new XPopup.Builder(this)
                     .isLightNavigationBar(true)
                     .hasShadowBg(false)
-                    .asLoading();
+                    .asLoading(title);
         }
         loadingPopup.show();
     }

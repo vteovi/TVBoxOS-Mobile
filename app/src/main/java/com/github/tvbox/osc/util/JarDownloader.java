@@ -128,7 +128,14 @@ public final class JarDownloader {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ConcurrentHashMap<String, Task> tasks = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final ExecutorService worker = Executors.newFixedThreadPool(2, new ThreadFactory() {
+    /**
+     * 同时下载几个爬虫 jar。
+     *
+     * <p>以前是 2：订阅页同时缓存多个订阅时，第 3 个开始就得排队，用户看到的就是
+     * 「上一个没下完，下一个不动」。提到 4 之后，常用的「一次缓存三五个订阅」
+     * 基本能同时下完；再多的仍然排队（不至于把带宽和内存全占掉）。</p>
+     */
+    private final ExecutorService worker = Executors.newFixedThreadPool(4, new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "jar-download");

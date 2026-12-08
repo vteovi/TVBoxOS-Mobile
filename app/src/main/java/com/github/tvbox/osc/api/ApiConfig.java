@@ -71,8 +71,13 @@ public class ApiConfig {
     private List<IJKCode> ijkCodes;
     private String spider = null;
     public String wallpaper = "";
-    /** 最近一次预下载的爬虫地址，取消缓存时用 */
-    private volatile String prefetchJarUrl = null;
+    /**
+     * 每个订阅地址最近一次预下载的爬虫 jar 地址，取消缓存时用。
+     *
+     * <p>以前是单个字段，同时缓存多个订阅时会被后来者覆盖，「停止」就会取消错 jar
+     * （或者干脆取消不掉）。</p>
+     */
+    private final Map<String, String> prefetchJars = new ConcurrentHashMap<>();
 
     private SourceBean emptyHome = new SourceBean();
 
@@ -437,7 +442,7 @@ public class ApiConfig {
             OkGo.getInstance().cancelTag(prefetchTag(apiUrl));
         } catch (Throwable ignored) {
         }
-        String jar = prefetchJarUrl;
+        String jar = prefetchJars.remove(apiUrl);
         if (!TextUtils.isEmpty(jar)) {
             try {
                 JarDownloader.get().cancel(jar);
@@ -484,7 +489,7 @@ public class ApiConfig {
         if (!force && cache.exists() && cache.length() > 0) {
             // 配置已经缓存过（以前用过这个订阅），那就只预热它依赖的 jar
             notifyPrefetchProgress(callback, "已有本地缓存，正在准备爬虫…");
-            prefetchSpiderJar(readTextFile(cache), false, "", callback);
+            prefetchSpiderJar(apiUrl, readTextFile(cache), false, "", callback);
             return;
         }
         String[] resolved = resolveConfigUrl(apiUrl);
@@ -514,7 +519,7 @@ public class ApiConfig {
                             writeConfigCache(cache, json);
                             writeCacheMeta(meta, MD5.string2MD5(json), System.currentTimeMillis());
                             notifyPrefetchProgress(callback, "配置已下载，正在准备爬虫…");
-                            prefetchSpiderJar(json, force, outcome.detail, callback);
+                            prefetchSpiderJar(apiUrlFinal, json, force, outcome.detail, callback);
                         } catch (Throwable th) {
                             th.printStackTrace();
                             notifyPrefetchDone(callback, false, "订阅解析失败");
@@ -554,8 +559,8 @@ public class ApiConfig {
      * 所以回到首页时加载这一步直接命中缓存，省掉一次几 MB 的下载。
      * 下载同样先落临时文件再改名，成功与否都不影响正式流程。
      */
-    private void prefetchSpiderJar(String configJson, final boolean force, final String okMessage,
-                                   final PrefetchCallback callback) {
+    private void prefetchSpiderJar(final String apiUrl, String configJson, final boolean force,
+                                   final String okMessage, final PrefetchCallback callback) {
         if (TextUtils.isEmpty(configJson)) {
             notifyPrefetchDone(callback, true, okMessage);
             return;
@@ -578,7 +583,7 @@ public class ApiConfig {
                 notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
-            prefetchJarUrl = jarUrl;
+            prefetchJars.put(apiUrl, jarUrl);
             final File jar = JarDownloader.cacheFile(jarUrl);
             // 重新缓存要拿到上游最新的一版爬虫，所以不命中已有文件（下载器仍是下完才替换）
             if (!force && jar.exists() && jar.length() > 0) {
@@ -595,6 +600,7 @@ public class ApiConfig {
 
                 @Override
                 public void onDone(boolean ok, File file, String message) {
+                    prefetchJars.remove(apiUrl);
                     if (ok) {
                         notifyPrefetchDone(callback, true, okMessage);
                         return;
@@ -870,7 +876,7 @@ public class ApiConfig {
      * dex 加载本身仍然串行（见 JarLoader.load 的锁），因为类加载器是整表替换，
      * 但这一步不涉及网络，不会拖慢下载。
      */
-    private static final ExecutorService jarLoadExecutor = Executors.newFixedThreadPool(3,
+    private static final ExecutorService jarLoadExecutor = Executors.newFixedThreadPool(4,
             new java.util.concurrent.ThreadFactory() {
                 @Override
                 public Thread newThread(Runnable r) {

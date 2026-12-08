@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat;
 import com.chad.library.adapter.base.BaseQuickAdapter;
 import com.chad.library.adapter.base.BaseViewHolder;
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.api.SubsCacheManager;
 import com.github.tvbox.osc.api.SubscriptionChecker;
 import com.github.tvbox.osc.bean.Subscription;
 import com.github.tvbox.osc.util.SubsCache;
@@ -24,19 +25,12 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
      */
     private String loadingUrl;
 
-    /** 正在缓存的那条订阅地址（空 = 没有缓存任务在跑） */
-    private String cachingUrl;
-
     public SubscriptionAdapter() {
         super(R.layout.item_subscription);
     }
 
     public void setLoadingUrl(String url) {
         this.loadingUrl = url;
-    }
-
-    public void setCachingUrl(String url) {
-        this.cachingUrl = url;
     }
 
     @Override
@@ -80,8 +74,11 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         action.setVisibility(View.VISIBLE);
         helper.addOnClickListener(R.id.tv_cache_action);
 
-        if (cachingUrl != null && cachingUrl.equals(url)) {
-            info.setText("正在缓存…（可随时停止）");
+        // 每个订阅各自一条任务，可以同时缓存多个；这里只读自己那条
+        SubsCacheManager.Job job = SubsCacheManager.get().getJob(url);
+        if (job != null && job.isRunning()) {
+            String stage = job.stage == null ? "" : job.stage.trim();
+            info.setText(stage.isEmpty() ? "正在缓存…（可随时停止）" : stage);
             info.setTextColor(ContextCompat.getColor(info.getContext(), R.color.colorPrimary));
             // 可点：点了就是停止。后台继续下 + 明确的停止入口
             action.setText("停止");

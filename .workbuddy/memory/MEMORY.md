@@ -24,6 +24,9 @@
 - ViewBinding 按默认布局定类型：变体独有控件用 `findViewById`+判空。**「mBinding 未初始化」= 构建残留了别的分支的 layout 变体**（`aapt2 dump resources` 查、clean 重建）。
 - 底部导航 58dp / 图标 24dp / **纯白背景勿动**；sw600dp 用 `NavigationRailView`，代码统一 `NavigationBarView`；菜单 `menu/` 与 `menu-sw600dp/` 是两份文件，改菜单要同步。
 - `MainActivity`=ViewPager2(Home/My)；首页分栏 `HomeFragment`（旧 ViewPager + `DslTabLayout`）；直播/订阅独立 Activity；搜索页 `FastSearchActivity` 已并入底部导航。
+- 订阅缓存任务是**应用级单例** `api/SubsCacheManager`（参照 `SubscriptionChecker`）：按 url 存 Job、
+  可多任务并行、切页面不停、Listener 300ms 合并通知。页面只做观察者（onResume 注册/onPause 移除）。
+  底层 `JarDownloader.worker`=4、`ApiConfig.jarLoadExecutor`=4。
 - `DetailActivity`：手机点标题弹 `VideoDetailDialog`，`Utils.isTablet()` 时不弹、信息在右栏 → 大屏要单独入口（`ext_copy_link` 共用 `copyCurrentVodUrl()`）。
 
 ## 高频坑

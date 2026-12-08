@@ -16,6 +16,7 @@ import com.chad.library.adapter.base.BaseQuickAdapter
 import com.github.tvbox.osc.R
 import com.github.tvbox.osc.api.ApiConfig
 import com.github.tvbox.osc.api.ApiConfig.PrefetchCallback
+import com.github.tvbox.osc.api.SubsCacheManager
 import com.github.tvbox.osc.api.SubscriptionChecker
 import com.github.tvbox.osc.base.BaseVbActivity
 import com.github.tvbox.osc.bean.Source
@@ -64,8 +65,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     private val hideLoadStatusTask = Runnable { clearLoadStatus() }
     private var loadRound = 0
     private var loadingUrl: String? = null
-    /** 正在缓存的订阅地址（同一时间只跑一个缓存任务，免得两条进度互相盖） */
-    private var cachingUrl: String? = null
+    /**
+     * 缓存任务监听：任务跑在应用级单例里，页面只是观察者。
+     * 切到别的页面不中断，回到订阅页重新注册就能接着看到进度。
+     */
+    private val cacheListener = SubsCacheManager.Listener { onCacheJobChanged() }
     /** 当前使用的订阅被重新缓存过：返回首页时要重新解析一次配置 */
     private var cacheRefreshPending = false
 
@@ -262,52 +266,69 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             ToastUtils.showShort("内置/本地订阅无需缓存")
             return
         }
-        if (cachingUrl != null) {
-            if (cachingUrl == url) {
-                // 同一张卡片再点一次 = 停止（切到别的页面也会继续下，这里给个明确的出口）
-                ApiConfig.get().cancelPrefetch(url)
-                cachingUrl = null
-                mSubscriptionAdapter.setCachingUrl(null)
-                mSubscriptionAdapter.notifyDataSetChanged()
-                showLoadStatus("已停止缓存「${displayName(subscription)}」", false)
-            } else {
-                ToastUtils.showLong("正在缓存「${displayName(subscription)}」，请稍候")
-            }
+        val manager = SubsCacheManager.get()
+        val name = displayName(subscription)
+        // 同一张卡片在跑的时候再点 = 停止；别的订阅在跑不影响这一条，可以同时缓存多个
+        if (manager.isRunning(url)) {
+            manager.stop(url)
+            mSubscriptionAdapter.notifyDataSetChanged()
+            showLoadStatus("已停止缓存「$name」", false)
             return
         }
-        val name = displayName(subscription)
-        cachingUrl = url
-        mSubscriptionAdapter.setCachingUrl(url)
-        mSubscriptionAdapter.notifyDataSetChanged()
-        showLoadStatus(if (force) "正在重新缓存「$name」…" else "正在缓存「$name」…", true)
-        ApiConfig.get().prefetchConfig(url, force, object : PrefetchCallback {
-            override fun onPrefetchProgress(stage: String) {
-                if (cachingUrl != url) return
-                showLoadStatus("「$name」$stage", true)
-            }
-
-            override fun onPrefetchDone(success: Boolean, message: String) {
-                if (cachingUrl != url) return // 已停止或已切到别的订阅，忽略迟到回调
-                cachingUrl = null
-                mSubscriptionAdapter.setCachingUrl(null)
-                mSubscriptionAdapter.notifyDataSetChanged()
-                if (isFinishing || isDestroyed) return
-                if (success) {
-                    SubsCache.markCached(url)
-                    // 当前正在用的订阅被重新缓存了，回首页要按新缓存重新解析一次
-                    if (url == mSelectedUrl) cacheRefreshPending = true
-                    val info = SubsCache.shortInfo(url)
-                    val detail = when {
-                        info.isNotEmpty() -> "（$info）"
-                        message.isNotEmpty() -> "（$message）"
-                        else -> ""
-                    }
-                    showLoadStatus("「$name」已缓存到本地$detail", false)
-                } else {
-                    showLoadStatus("「$name」缓存失败：$message", false, true)
+        manager.start(url, name, force) { job ->
+            // 页面可能已经销毁（切走了），任务本身还在后台跑，这里只管提示
+            if (isFinishing || isDestroyed) return@start
+            mSubscriptionAdapter.notifyDataSetChanged()
+            if (job.state == SubsCacheManager.STATE_OK) {
+                // 当前正在用的订阅被重新缓存了，回首页要按新缓存重新解析一次
+                if (url == mSelectedUrl) cacheRefreshPending = true
+                val info = SubsCache.shortInfo(url)
+                val detail = when {
+                    info.isNotEmpty() -> "（$info）"
+                    job.message.isNotEmpty() -> "（${job.message}）"
+                    else -> ""
                 }
+                showLoadStatus("「$name」已缓存到本地$detail", false)
+            } else {
+                showLoadStatus("「$name」缓存失败：${job.message}", false, true)
             }
-        })
+        }
+        mSubscriptionAdapter.notifyDataSetChanged()
+        updateCacheStatusBar()
+    }
+
+    /**
+     * 状态条显示当前所有缓存任务。
+     *
+     * <p>缓存任务在应用级单例里跑，可以同时有多条；这里汇总成一句话，
+     * 免得两个订阅一起缓存时状态条来回跳。</p>
+     */
+    private fun updateCacheStatusBar() {
+        if (isFinishing || isDestroyed) return
+        val running = SubsCacheManager.get().runningJobs()
+        if (running.isEmpty()) return
+        val names = running.take(3).joinToString("、") { job ->
+            job.name.ifEmpty { "未命名订阅" }
+        }
+        val more = if (running.size > 3) " 等 ${running.size} 个" else ""
+        val stage = running.firstOrNull { it.stage.isNotEmpty() }?.stage.orEmpty()
+        val text = buildString {
+            append("正在缓存 ")
+            append(names)
+            append(more)
+            if (stage.isNotEmpty()) {
+                append(" · ")
+                append(stage)
+            }
+        }
+        showLoadStatus(text, true)
+    }
+
+    /** 缓存任务状态变化（主线程）：刷新卡片与状态条 */
+    private fun onCacheJobChanged() {
+        if (isFinishing || isDestroyed) return
+        mSubscriptionAdapter.notifyDataSetChanged()
+        updateCacheStatusBar()
     }
 
     private fun confirmClearCache(subscription: Subscription) {
@@ -408,7 +429,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             addSub2List(name, url, checked)
             mSubscriptionAdapter.setNewData(mSubscriptions)
         } else if (url.startsWith("http")) {
-            showLoadingDialog()
+            // 这里的转圈只是「读取订阅配置、判断单线路/多线路/多仓」，不下爬虫
+            showLoadingDialog("正在读取订阅，解析线路与仓库…")
             OkGo.get<String>(url)
                 .tag("get_subscription")
                 .execute(object : AbsCallback<String?>() {
@@ -753,8 +775,14 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         checker.restore()
         // 已经删掉的订阅不该继续占着统计数字
         checker.retainResults(mSubscriptions.mapNotNull { it.url })
+        // 回到页面时先清掉上一轮的状态条（可能还停着「正在缓存」，其实早就跑完了）
+        clearLoadStatus()
         checker.addListener(this)
+        SubsCacheManager.get().addListener(cacheListener)
         refreshCheckStatus()
+        // 页面重建后，把还在跑的缓存任务重新显示出来
+        mSubscriptionAdapter.notifyDataSetChanged()
+        updateCacheStatusBar()
         // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
         if (!checker.isRunning && checker.isResultPending) {
             checker.consumeResult()
@@ -1103,6 +1131,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onPause()
         // 只取消界面刷新，不断检测：检测本身在应用级单例里跑，切页面/回桌面都继续
         checker.removeListener(this)
+        SubsCacheManager.get().removeListener(cacheListener)
         // 更新缓存。注意 mSelectedUrl 为空时绝对不能写：那会把首页正在用的数据源地址清掉，
         // 下次冷启动 loadConfig 直接以"地址为空"收场，首页一片空白。
         if (!TextUtils.isEmpty(mSelectedUrl)) {
