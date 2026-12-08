@@ -12,6 +12,9 @@
 ## 构建
 - 仓库 `D:/WorkBuddy/TVBoxOS-Mobile`；`applicationId=com.github.tvbox.osc.mobile`。
 - `export JAVA_HOME=/c/Java/jdk-17 && export PATH="/c/Java/jdk-17/bin:$PATH" && export ANDROID_HOME=/c/Android/Sdk`（shell 不继承用户环境变量）。
+- **构建一律加 `--offline`**（`compileArm64v8ReleaseJavaWithJavac --offline` 5s、`assembleArm64v8Release --offline` 6s）。
+  `gradlePluginPortal()` 国内不可达（20s 无响应）且排在仓库第一位 → 每次构建挂死十几分钟，
+  已在 build.gradle/settings.gradle 删除；阿里云提到最前。依赖缓存被清后需联网补齐一次。
 - `./gradlew assembleArm64v8Release --console=plain` → `app/build/outputs/apk/arm64v8/release/TVBox-Mobile-v<ver>-arm64v8.apk`；改 .kt 必单独跑 `compileArm64v8DebugKotlin`。
 - 签名 `TVBoxOSC.jks`（全 `TVBoxOSC`），别 `git add -A`（根目录 APK 已 ignore）。
 - 源码与 md 均为 **CRLF**：`Edit` 长段落常因 LF 不匹配失败 → 大段改用 Python `newline=''` 按行替换；出包后 `cp` 到项目根目录。
