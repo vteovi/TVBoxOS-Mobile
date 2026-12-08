@@ -1443,32 +1443,38 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
-    private String removeMinorityUrl(String tsUrlPre, String m3u8content) {
+    /**
+     * m3u8 去广告 + 相对地址绝对化。
+     *
+     * <p>返回 null 表示「原样播放」：播放器拿到的是原始 m3u8 地址，相对路径由它按原
+     * base 解析，最稳。</p>
+     *
+     * <p>只有确认存在少量广告分片（少数派 ≤3 段）时才改写并托管到本地 /m3u8。一旦
+     * 托管，base 就变成 http://127.0.0.1:port/m3u8，<b>所有</b>相对地址都必须绝对化，
+     * 包括 #EXT-X-KEY 的 URI —— 以前只处理第一条 KEY（这个站第一条恰好是
+     * METHOD=NONE，没有 URI），真正的 AES-128 key 保持相对路径，被解析成
+     * http://127.0.0.1:port/key_xxx，本地服务器回一个错误页，Exo 就报
+     * 「Unsupported key size: 15271 bytes」。</p>
+     */
+    private String removeMinorityUrl(String baseUrl, String m3u8content) {
         if (!m3u8content.startsWith("#EXTM3U")) return null;
-        String linesplit = "\n";
-        if (m3u8content.contains("\r\n"))
-            linesplit = "\r\n";
-        String[] lines = m3u8content.split(linesplit);
+        String linesplit = m3u8content.contains("\r\n") ? "\r\n" : "\n";
+        String[] lines = m3u8content.split(linesplit, -1);
 
         HashMap<String, Integer> preUrlMap = new HashMap<>();
+        int totalSegments = 0;
         for (String line : lines) {
-            if (line.length() == 0 || line.charAt(0) == '#') {
-                continue;
-            }
+            if (line.length() == 0 || line.charAt(0) == '#') continue;
             int ilast = line.lastIndexOf('.');
-            if (ilast <= 4) {
-                continue;
-            }
+            if (ilast <= 4) continue;
+            totalSegments++;
             String preUrl = line.substring(0, ilast - 4);
             Integer cnt = preUrlMap.get(preUrl);
-            if (cnt != null) {
-                preUrlMap.put(preUrl, cnt + 1);
-            } else {
-                preUrlMap.put(preUrl, 1);
-            }
+            preUrlMap.put(preUrl, cnt == null ? 1 : cnt + 1);
         }
-        if (preUrlMap.size() <= 1) return null;
-        if (preUrlMap.size() > 5) return null;//too many different url, can not identify ads url
+        if (preUrlMap.size() <= 1 || preUrlMap.size() > 5) return null;
+        if (totalSegments < 4) return null;
+
         int maxTimes = 0;
         String maxTimesPreUrl = "";
         for (Map.Entry<String, Integer> entry : preUrlMap.entrySet()) {
@@ -1478,41 +1484,66 @@ public class PlayFragment extends BaseLazyFragment {
             }
         }
         if (maxTimes == 0) return null;
+        int minority = totalSegments - maxTimes;
+        // 少数派超过 3 段，多半是正片的另一条线路或拼接段（#EXT-X-DISCONTINUITY 前后），
+        // 当广告删掉会直接丢内容。这种情况不托管，原样播。
+        if (minority <= 0 || minority > 3 || maxTimes < 3) return null;
 
-        boolean dealedExtXKey = false;
         for (int i = 0; i < lines.length; ++i) {
-            if (!dealedExtXKey && lines[i].startsWith("#EXT-X-KEY")) {
-                String keyUrl = StringUtils.substringBetween(lines[i], "URI=\"", "\"");
-                if (keyUrl != null && !keyUrl.startsWith("http://") && !keyUrl.startsWith("https://")) {
-                    String newKeyUrl;
-                    if (keyUrl.charAt(0) == '/') {
-                        int ifirst = tsUrlPre.indexOf('/', 9);//skip https://, http://
-                        newKeyUrl = tsUrlPre.substring(0, ifirst) + keyUrl;
-                    } else
-                        newKeyUrl = tsUrlPre + keyUrl;
-                    lines[i] = lines[i].replace("URI=\"" + keyUrl + "\"", "URI=\"" + newKeyUrl + "\"");
-                }
-                dealedExtXKey = true;
-            }
-            if (lines[i].length() == 0 || lines[i].charAt(0) == '#') {
+            if (lines[i].length() == 0) continue;
+            if (lines[i].charAt(0) == '#') {
+                // KEY / MAP / MEDIA / I-FRAME-STREAM-INF 的 URI 都要绝对化
+                lines[i] = absolutizeUriAttributes(lines[i], baseUrl);
                 continue;
             }
-            if (lines[i].startsWith(maxTimesPreUrl)) {
-                if (!lines[i].startsWith("http://") && !lines[i].startsWith("https://")) {
-                    if (lines[i].charAt(0) == '/') {
-                        int ifirst = tsUrlPre.indexOf('/', 9);//skip https://, http://
-                        lines[i] = tsUrlPre.substring(0, ifirst) + lines[i];
-                    } else
-                        lines[i] = tsUrlPre + lines[i];
-                }
-            } else {
+            if (!lines[i].startsWith(maxTimesPreUrl)) {
                 if (i > 0 && lines[i - 1].length() > 0 && lines[i - 1].charAt(0) == '#') {
                     lines[i - 1] = "";
                 }
                 lines[i] = "";
+            } else {
+                lines[i] = absolutize(baseUrl, lines[i]);
             }
         }
         return StringUtils.join(lines, linesplit);
+    }
+
+    private static final java.util.regex.Pattern URI_ATTR =
+            java.util.regex.Pattern.compile("URI=\"([^\"]+)\"",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** 把一行标签里所有 URI="..." 的相对地址转成绝对地址 */
+    private static String absolutizeUriAttributes(String line, String baseUrl) {
+        if (line.indexOf("URI=") < 0) return line;
+        try {
+            java.util.regex.Matcher m = URI_ATTR.matcher(line);
+            StringBuffer sb = new StringBuffer();
+            boolean found = false;
+            while (m.find()) {
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(
+                        "URI=\"" + absolutize(baseUrl, m.group(1)) + "\""));
+                found = true;
+            }
+            if (!found) return line;
+            m.appendTail(sb);
+            return sb.toString();
+        } catch (Throwable th) {
+            return line;
+        }
+    }
+
+    /** 相对地址 → 绝对地址；已是绝对地址（http/https/data）原样返回 */
+    private static String absolutize(String baseUrl, String ref) {
+        if (ref == null || ref.isEmpty()) return ref;
+        String lower = ref.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("data:")) {
+            return ref;
+        }
+        try {
+            return new java.net.URL(new java.net.URL(baseUrl), ref).toString();
+        } catch (Throwable th) {
+            return ref;
+        }
     }
 
     private static final java.util.regex.Pattern LOCAL_PROXY_PORT =

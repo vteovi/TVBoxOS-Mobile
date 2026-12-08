@@ -133,7 +133,6 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             if (position !in mSubscriptions.indices) return@setOnItemChildClickListener
             val subscription = mSubscriptions[position]
             when (view.id) {
-                R.id.iv_del -> deleteSubscription(subscription)
                 R.id.tv_cache_action -> cacheSubscription(subscription, force = SubsCache.isCached(subscription.url))
                 R.id.tv_check_action -> checkSingleSubscription(subscription)
             }
@@ -174,6 +173,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                         actions.add("缓存该订阅（切换时直读本地）")
                     }
                 }
+                // 删除从卡片右上角挪到这里：内置和当前使用中的不能删，干脆不显示这一项
+                if (!item.isBuiltIn && !item.isChecked && item.url != mSelectedUrl) {
+                    actions.add("删除订阅")
+                }
                 XPopup.Builder(this)
                     .atView(view.findViewById(R.id.tv_name))
                     .hasShadowBg(false)
@@ -212,6 +215,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                             "缓存该订阅（切换时直读本地）" -> cacheSubscription(item, false)
                             "重新缓存（更新采集站、爬虫）" -> cacheSubscription(item, true)
                             "清除缓存（恢复自动更新）" -> confirmClearCache(item)
+                            "删除订阅" -> deleteSubscription(item)
                         }
                     }.show()
                 true
@@ -259,7 +263,16 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             return
         }
         if (cachingUrl != null) {
-            ToastUtils.showLong("正在缓存「${displayName(subscription)}」，请稍候")
+            if (cachingUrl == url) {
+                // 同一张卡片再点一次 = 停止（切到别的页面也会继续下，这里给个明确的出口）
+                ApiConfig.get().cancelPrefetch(url)
+                cachingUrl = null
+                mSubscriptionAdapter.setCachingUrl(null)
+                mSubscriptionAdapter.notifyDataSetChanged()
+                showLoadStatus("已停止缓存「${displayName(subscription)}」", false)
+            } else {
+                ToastUtils.showLong("正在缓存「${displayName(subscription)}」，请稍候")
+            }
             return
         }
         val name = displayName(subscription)
@@ -274,6 +287,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             }
 
             override fun onPrefetchDone(success: Boolean, message: String) {
+                if (cachingUrl != url) return // 已停止或已切到别的订阅，忽略迟到回调
                 cachingUrl = null
                 mSubscriptionAdapter.setCachingUrl(null)
                 mSubscriptionAdapter.notifyDataSetChanged()

@@ -44,12 +44,8 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         helper.setText(R.id.tv_name,item.getName())
         .setText(R.id.tv_url,item.getUrl())
         .setChecked(R.id.cb,item.isChecked())
-        .setVisible(R.id.iv_pushpin,item.isTop())
-        .setVisible(R.id.iv_del,!item.isBuiltIn());
+        .setVisible(R.id.iv_pushpin,item.isTop());
 
-        if (!item.isBuiltIn()) {
-            helper.addOnClickListener(R.id.iv_del);
-        }
         // 卡片描边跟随「当前使用中的订阅」（背景是 selector，靠 selected 状态切换）
         helper.itemView.setSelected(item.isChecked());
 
@@ -85,11 +81,12 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         helper.addOnClickListener(R.id.tv_cache_action);
 
         if (cachingUrl != null && cachingUrl.equals(url)) {
-            info.setText("正在缓存…");
+            info.setText("正在缓存…（可随时停止）");
             info.setTextColor(ContextCompat.getColor(info.getContext(), R.color.colorPrimary));
-            action.setText("缓存中");
-            action.setAlpha(0.5f);
-            action.setEnabled(false);
+            // 可点：点了就是停止。后台继续下 + 明确的停止入口
+            action.setText("停止");
+            action.setAlpha(1f);
+            action.setEnabled(true);
             return;
         }
         action.setEnabled(true);

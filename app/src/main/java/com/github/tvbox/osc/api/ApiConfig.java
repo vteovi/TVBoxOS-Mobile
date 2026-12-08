@@ -71,6 +71,8 @@ public class ApiConfig {
     private List<IJKCode> ijkCodes;
     private String spider = null;
     public String wallpaper = "";
+    /** 最近一次预下载的爬虫地址，取消缓存时用 */
+    private volatile String prefetchJarUrl = null;
 
     private SourceBean emptyHome = new SourceBean();
 
@@ -429,6 +431,25 @@ public class ApiConfig {
         });
     }
 
+    /** 订阅页「停止」：把配置下载和爬虫下载一起取消 */
+    public void cancelPrefetch(String apiUrl) {
+        try {
+            OkGo.getInstance().cancelTag(prefetchTag(apiUrl));
+        } catch (Throwable ignored) {
+        }
+        String jar = prefetchJarUrl;
+        if (!TextUtils.isEmpty(jar)) {
+            try {
+                JarDownloader.get().cancel(jar);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String prefetchTag(String apiUrl) {
+        return "prefetch:" + (apiUrl == null ? "" : apiUrl);
+    }
+
     private static void notifyPrefetchProgress(final PrefetchCallback callback, final String stage) {
         if (callback == null) return;
         PREFETCH_MAIN.post(new Runnable() {
@@ -471,6 +492,7 @@ public class ApiConfig {
         final String configKey = resolved[1];
         final String apiUrlFinal = apiUrl;
         OkGo.<String>get(configUrl)
+                .tag(prefetchTag(apiUrlFinal))
                 .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
@@ -556,6 +578,7 @@ public class ApiConfig {
                 notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
+            prefetchJarUrl = jarUrl;
             final File jar = JarDownloader.cacheFile(jarUrl);
             // 重新缓存要拿到上游最新的一版爬虫，所以不命中已有文件（下载器仍是下完才替换）
             if (!force && jar.exists() && jar.length() > 0) {

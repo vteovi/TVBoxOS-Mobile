@@ -76,6 +76,8 @@ public final class JarDownloader {
         volatile long lastActivityAt;
         volatile boolean running;
         volatile boolean ok;
+        /** 用户点了「停止」：写盘循环看到就尽快退出，不再重试 */
+        volatile boolean canceled;
         volatile String message = "";
 
         final List<Callback> callbacks = new CopyOnWriteArrayList<>();
@@ -226,6 +228,21 @@ public final class JarDownloader {
         return started;
     }
 
+    /**
+     * 取消某个地址正在进行的下载（订阅页「停止」用）。
+     *
+     * @return 是否真的停掉了一个在跑的任务
+     */
+    public boolean cancel(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        Task task = tasks.get(url);
+        if (task == null || !task.running) return false;
+        task.canceled = true;
+        delete(task.part);
+        finish(task, false, task.target.exists() ? task.target : null, "已取消", true);
+        return true;
+    }
+
     /** 本地缓存文件路径（与 ApiConfig 里完全一致，改一处要改两处） */
     public static File cacheFile(String jarUrl) {
         return new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
@@ -260,6 +277,12 @@ public final class JarDownloader {
                 finish(task, true, saved, "", true);
                 return;
             } catch (Throwable th) {
+                if (task.canceled) {
+                    // 用户主动停止：不重试、不保留半截文件，避免下次误续传
+                    delete(task.part);
+                    finish(task, false, task.target.exists() ? task.target : null, "已取消", true);
+                    return;
+                }
                 message = describe(th);
                 System.out.println("csp.jar 下载失败(" + attempt + "/" + MAX_ATTEMPT + "): "
                         + task.url + " -> " + message);
@@ -310,6 +333,7 @@ public final class JarDownloader {
                 long written = base;
                 int count;
                 while ((count = in.read(buffer)) != -1) {
+                    if (task.canceled) throw new IOException("已取消");
                     out.write(buffer, 0, count);
                     written += count;
                     task.downloaded = written;
