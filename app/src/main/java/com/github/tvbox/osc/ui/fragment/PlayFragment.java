@@ -1192,6 +1192,29 @@ public class PlayFragment extends BaseLazyFragment {
         try {
             org.json.JSONObject obj = new org.json.JSONObject(json);
             StringBuilder sb = new StringBuilder();
+            // 运行时初始化耗时：区分「App 自己慢」和「站点慢」，这是最容易被误判的一层
+            long initMs = com.github.tvbox.osc.util.py.NativePythonEngine.lastInitMillis;
+            if (initMs > 0) {
+                sb.append("Python 运行时初始化：").append(initMs).append("ms")
+                        .append("（解压 ")
+                        .append(com.github.tvbox.osc.util.py.NativePythonEngine.lastExtractMillis)
+                        .append("ms）\n");
+            }
+            // 网络路径：.py 爬虫的请求正常走 Java OkHttp 桥；桥在个别机器上不通时会
+            // 自动退回 Python 原生请求，这里写明是哪一种，省得下次猜
+            org.json.JSONObject net = obj.optJSONObject("net");
+            if (net != null) {
+                if (net.optBoolean("java", false)) {
+                    sb.append("网络：Java OkHttp 桥\n");
+                } else {
+                    sb.append("网络：Python 原生请求（Java 桥已回落");
+                    int fails = net.optInt("fails", 0);
+                    String err = net.optString("err", "");
+                    if (fails > 0) sb.append("，失败 ").append(fails).append(" 次");
+                    if (!TextUtils.isEmpty(err)) sb.append("：").append(err);
+                    sb.append("）\n");
+                }
+            }
             // 最先写「被脚本 catch 掉的异常」：脚本返回站点根地址基本都源于它
             org.json.JSONArray exc = obj.optJSONArray("exc");
             if (exc != null && exc.length() > 0) {

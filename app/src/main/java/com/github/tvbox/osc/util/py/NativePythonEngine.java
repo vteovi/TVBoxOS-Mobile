@@ -57,6 +57,13 @@ public final class NativePythonEngine {
     private static final Object INIT_LOCK = new Object();
     private static volatile Boolean nativeAvailable;
     private static volatile boolean runtimeReady;
+    private static final java.util.concurrent.atomic.AtomicBoolean WARM_STARTED =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** 最近一次运行时初始化的总耗时（毫秒），诊断弹窗里显示，便于判断「慢在初始化还是慢在站点」。 */
+    public static volatile long lastInitMillis = 0L;
+    /** 最近一次初始化里解压资源占用的时间（毫秒）。 */
+    public static volatile long lastExtractMillis = 0L;
 
     private static native byte[] nativeInit(
             byte[] homeDir,
@@ -304,6 +311,40 @@ public final class NativePythonEngine {
     }
 
     /**
+     * 后台预热运行时（解压 + CPython 初始化 + requests/shims 预导入）。
+     *
+     * <p>CPython 冷启动在 Android 上要好几秒，以前全压在该源第一次请求上，
+     * 用户看到的就是「点进详情页半天不出海报」。App 启动后在后台先做掉，
+     * 之后真正的调用基本不用等。失败不影响使用，首次调用会重新尝试。</p>
+     */
+    public static void warmUp(Context ctx) {
+        if (ctx == null || !WARM_STARTED.compareAndSet(false, true)) return;
+        if (!isAvailable()) return;
+        final Context app = ctx.getApplicationContext();
+        // 低内存设备（多为老电视盒子）别常驻几十 MB 解释器：宁可慢一点，也别把别的源挤崩
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    app.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null && am.isLowRamDevice()) return;
+        } catch (Throwable ignored) {
+        }
+        Thread thread = new Thread(() -> {
+            long started = android.os.SystemClock.elapsedRealtime();
+            try {
+                ensureRuntimeInitialized(app);
+                LOG.i(TAG, "Python 运行时预热完成，耗时 "
+                        + (android.os.SystemClock.elapsedRealtime() - started) + "ms");
+            } catch (Throwable th) {
+                LOG.i(TAG, "Python 运行时预热失败（不影响使用，首次调用会重试）：" + th);
+            }
+        }, "py-warmup");
+        thread.setDaemon(true);
+        // 比 UI 线程低一档：别和首屏抢 CPU
+        thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+        thread.start();
+    }
+
+    /**
      * 首次调用时解压运行时资源并初始化 CPython。失败会抛 IOException，
      * 由 PySpider 转成「该源不可用」而不是让整页崩掉。
      */
@@ -313,6 +354,8 @@ public final class NativePythonEngine {
             if (runtimeReady) return;
             if (!isAvailable()) throw new IOException("设备上没有可用的内置 CPython 运行时（.so 未打包）");
 
+            long tStart = android.os.SystemClock.elapsedRealtime();
+            long tExtract = 0L;
             File root = new File(ctx.getFilesDir(), "python311");
             File versionFile = new File(root, ".version");
             String expectedVersion = readAssetText(ctx, ASSET_ROOT + "/runtime-version.txt").trim();
@@ -344,6 +387,8 @@ public final class NativePythonEngine {
                     writeBytes(baseInit, new byte[0]);
                 }
                 writeBytes(versionFile, expectedStamp.getBytes(StandardCharsets.UTF_8));
+                tExtract = android.os.SystemClock.elapsedRealtime() - tStart;
+                LOG.i(TAG, "运行时解压完成，耗时 " + tExtract + "ms");
             }
             hardenDynloadPermissions(dynloadDir);
 
@@ -360,7 +405,10 @@ public final class NativePythonEngine {
                 throw new IOException("内置 Python 初始化失败：" + status.optString("error", "unknown"));
             }
             runtimeReady = true;
-            LOG.i(TAG, "Python 运行时就绪");
+            lastExtractMillis = tExtract;
+            lastInitMillis = android.os.SystemClock.elapsedRealtime() - tStart;
+            LOG.i(TAG, "Python 运行时就绪，总耗时 " + lastInitMillis
+                    + "ms（其中解压 " + tExtract + "ms）");
         }
     }
 
@@ -390,6 +438,29 @@ public final class NativePythonEngine {
         }
     }
 
+    /** 脚本磁盘缓存有效期：6 小时。过期重新下载，下载失败继续用旧脚本。 */
+    private static final long SCRIPT_TTL_MS = 6L * 60L * 60L * 1000L;
+    /** 缓存命中也别完全不管更新：隔十分钟以上就在后台悄悄拉一次。 */
+    private static final long SCRIPT_REFRESH_AFTER_MS = 10L * 60L * 1000L;
+
+    private static final java.util.Set<String> SCRIPT_REFRESHING =
+            java.util.Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final java.util.concurrent.ExecutorService SCRIPT_REFRESH_POOL =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "py-script-refresh");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * 把脚本落到本地。
+     *
+     * <p>以前每次 init（切源、刷新订阅、重启后首次进入）都要重新下载一遍 .py：
+     * 站点慢的时候光这一步就是一两秒，而且脚本作者改一次我们也拿不到更新感知。
+     * 现在按 URL 缓存到 cacheDir，6 小时内直接用；命中时顺手在后台刷新，
+     * 下次生效。下载失败时宁可继续用旧脚本，也不让源整个不可用。</p>
+     */
     static String materializeScript(Context ctx, String siteKey, String api) throws IOException {
         if (api == null || api.trim().isEmpty()) throw new IOException("Python 源没有配置脚本地址");
         String target = api.trim();
@@ -399,16 +470,60 @@ public final class NativePythonEngine {
             throw new IOException("Python 脚本文件不存在：" + local.getAbsolutePath());
         }
         if (target.startsWith("http://") || target.startsWith("https://")) {
-            String code = fetchScriptSource(target);
             File dir = new File(ctx.getCacheDir(), "python-spiders/" + sha16(siteKey + ":" + target));
             dir.mkdirs();
             File file = new File(dir, "spider.py");
-            writeBytes(file, code.getBytes(StandardCharsets.UTF_8));
-            return file.getAbsolutePath();
+            long age = System.currentTimeMillis() - file.lastModified();
+            if (file.isFile() && file.length() > 0 && age >= 0 && age < SCRIPT_TTL_MS) {
+                if (age > SCRIPT_REFRESH_AFTER_MS) refreshScriptAsync(file, target);
+                return file.getAbsolutePath();
+            }
+            try {
+                String code = fetchScriptSource(target);
+                writeScriptAtomically(file, code);
+                return file.getAbsolutePath();
+            } catch (IOException error) {
+                if (file.isFile() && file.length() > 0) {
+                    LOG.i(TAG, "脚本刷新失败，继续使用缓存版本：" + error.getMessage());
+                    return file.getAbsolutePath();
+                }
+                throw error;
+            }
         }
         File local = new File(target);
         if (local.isFile()) return local.getAbsolutePath();
         throw new IOException("无法定位 Python 脚本地址：" + target);
+    }
+
+    /** 缓存命中时后台静默更新脚本，失败不影响当前使用。 */
+    private static void refreshScriptAsync(final File file, final String url) {
+        if (!SCRIPT_REFRESHING.add(url)) return;
+        try {
+            SCRIPT_REFRESH_POOL.execute(() -> {
+                try {
+                    String code = fetchScriptSource(url);
+                    writeScriptAtomically(file, code);
+                } catch (Throwable ignored) {
+                    // 站点抽风/断网时保留旧脚本，下次再试
+                } finally {
+                    SCRIPT_REFRESHING.remove(url);
+                }
+            });
+        } catch (Throwable th) {
+            SCRIPT_REFRESHING.remove(url);
+        }
+    }
+
+    private static void writeScriptAtomically(File file, String code) throws IOException {
+        byte[] bytes = code.getBytes(StandardCharsets.UTF_8);
+        File tmp = new File(file.getParentFile(), "spider.py.tmp");
+        writeBytes(tmp, bytes);
+        if (!tmp.renameTo(file)) {
+            // 个别文件系统不支持覆盖式 rename：退化成直接写
+            writeBytes(file, bytes);
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
     }
 
     private static String readAssetText(Context ctx, String assetPath) throws IOException {
@@ -435,7 +550,7 @@ public final class NativePythonEngine {
         dst.getParentFile().mkdirs();
         try (InputStream in = ctx.getAssets().open(assetPath);
              FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[65536];
             int n;
             while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
         }
@@ -446,7 +561,7 @@ public final class NativePythonEngine {
         String canonicalRoot = dstDir.getCanonicalPath() + File.separator;
         try (InputStream in = ctx.getAssets().open(assetPath);
              ZipInputStream zis = new ZipInputStream(in)) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[65536];
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 if (entry.isDirectory()) continue;

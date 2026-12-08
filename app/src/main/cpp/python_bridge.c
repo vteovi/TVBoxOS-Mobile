@@ -352,6 +352,18 @@ Java_com_github_tvbox_osc_util_py_NativePythonEngine_nativeInit(
                     PyErr_Clear();
                     register_net_module();
                     PyErr_Clear();
+                    /* 网络模块注册完之后才能预热 shims：_harden_requests_library()
+                     * 里会装 OkHttp 桥，桥依赖 _tvbox_net 已在 sys.modules 中，
+                     * 顺序错了会被判成不可用并永久降级。 */
+                    {
+                        PyObject *warm_fn = PyObject_GetAttrString(g_runner_mod, "warm_up");
+                        if (warm_fn && PyCallable_Check(warm_fn)) {
+                            PyObject *warm_ret = PyObject_CallObject(warm_fn, NULL);
+                            Py_XDECREF(warm_ret);
+                        }
+                        Py_XDECREF(warm_fn);
+                        PyErr_Clear();
+                    }
                     g_initialized = 1;
                     PyEval_SaveThread();
                     out = cstr_to_jbytes(env, "{\"ok\":true}", 11);

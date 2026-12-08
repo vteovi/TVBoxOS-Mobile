@@ -28,6 +28,9 @@ _THREAD_LOCAL_SESSIONS = threading.local()
 _NET_LOCK = threading.Lock()
 _JAVA_HTTP_READY = False  # JNI 桥 _tvbox_net 可用且未降级
 _tvbox_net = None  # JNI 注册的 _tvbox_net 模块（没注册就是 None）
+_BRIDGE_FAILS = 0        # 桥连续失败次数，到阈值就永久回落到原生 requests
+_BRIDGE_LAST_ERROR = ""  # 最近一次桥失败原因（诊断里显示）
+_BRIDGE_MAX_FAILS = 3
 
 # 这些请求头交给 Java/OkHttp 自己决定，透传过去会破坏它的解压与连接复用
 _HOP_BY_HOP_HEADERS = frozenset({
@@ -144,7 +147,10 @@ def _install_output_capture():
 def _diagnostics_json():
     try:
         with _DIAG_LOCK:
-            payload = {"req": list(_REQ_LOG), "out": list(_OUT_LOG), "exc": list(_EXC_LOG)}
+            payload = {"req": list(_REQ_LOG), "out": list(_OUT_LOG), "exc": list(_EXC_LOG),
+                       "net": {"java": bool(_JAVA_HTTP_READY),
+                               "fails": _BRIDGE_FAILS,
+                               "err": _BRIDGE_LAST_ERROR}}
         return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -260,8 +266,8 @@ def _harden_requests_library():
 
             _pooled_api_request._mm_pooled = True
             requests.api.request = _pooled_api_request
-            requests.request = _pooled_api_request
-
+            requests.request = _pooled_api_request
+
         _install_java_http_bridge()
 
 
@@ -437,24 +443,34 @@ def _install_java_http_bridge():
 
     def _patched_send(self, request, stream=False, timeout=None, verify=True,
                       cert=None, proxies=None):
-        global _JAVA_HTTP_READY
-        if not _JAVA_HTTP_READY:
+        global _JAVA_HTTP_READY, _BRIDGE_FAILS, _BRIDGE_LAST_ERROR
+
+        def _native():
             return original_send(self, request, stream=stream, timeout=timeout,
                                  verify=verify, cert=cert, proxies=proxies)
+
+        if not _JAVA_HTTP_READY:
+            return _native()
         try:
-            return _java_http_send(request, stream=stream, timeout=timeout)
+            resp = _java_http_send(request, stream=stream, timeout=timeout)
+            _BRIDGE_FAILS = 0
+            return resp
         except Exception as exc:
+            # 桥这条路不通就当场退回 Python 原生请求。
+            # 设备之间差异很大（系统代理 / VPN / 私有 DNS / 证书链），
+            # OkHttp 走得通不代表所有机器都走得通；以前这里直接把异常抛给脚本，
+            # 等于让这类机器上的所有 .py 源一起失效。宁可少一层指纹伪装，
+            # 也不能让源整个不可用。
             message = str(exc)
-            lowered = message.lower()
-            # 桥本身坏了（模块没注册/线程 attach 失败）：永久回落，别让所有源跟着挂
-            if "bridge" in lowered or "not ready" in lowered or "attach" in lowered:
+            _BRIDGE_FAILS += 1
+            _BRIDGE_LAST_ERROR = message[:160]
+            _note_exc("java bridge fallback(%d): %s" % (_BRIDGE_FAILS, message),
+                      "HTTPAdapter.send")
+            if _BRIDGE_FAILS >= _BRIDGE_MAX_FAILS:
                 _JAVA_HTTP_READY = False
-                _note_exc("java http bridge disabled: %s" % message, "HTTPAdapter.send")
-                return original_send(self, request, stream=stream, timeout=timeout,
-                                     verify=verify, cert=cert, proxies=proxies)
-            if "timeout" in lowered or "timed out" in lowered:
-                raise requests.exceptions.Timeout(message, request=request)
-            raise requests.exceptions.ConnectionError(message, request=request)
+                _note_exc("java http bridge disabled after %d failures" % _BRIDGE_FAILS,
+                          "HTTPAdapter.send")
+            return _native()
 
     _patched_send._tvbox_java = True
     adapter_cls.send = _patched_send
@@ -1115,6 +1131,26 @@ def _ensure_shims():
         _install_urllib_capture()
         _install_output_capture()
         _SHIMS_READY = True
+
+
+def warm_up():
+    """把 shims / requests 的导入成本提前到运行时初始化阶段。
+
+    以前这些都压在该源第一次 detailContent 上：用户点进详情页才开始 import
+    requests + urllib3（Android 上冷导入要一两秒），叠加站点请求就成了「点进去
+    半天不出海报」。宿主可以在后台线程先调一次本函数，真正的调用就不用再等。
+    必须在 _tvbox_net 模块注册之后调用，否则桥会判成不可用并永久降级。
+    """
+    started = time.time()
+    try:
+        _ensure_shims()
+        return json.dumps(
+            {"ok": True, "ms": int((time.time() - started) * 1000)}, ensure_ascii=False
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False
+        )
 
 
 def _make_exc_tracer(script_path):
