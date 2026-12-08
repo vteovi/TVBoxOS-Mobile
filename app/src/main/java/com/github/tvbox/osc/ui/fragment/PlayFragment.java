@@ -84,6 +84,7 @@ import com.github.tvbox.osc.ui.dialog.SubtitleDialog;
 import com.github.tvbox.osc.util.AdBlocker;
 import com.github.tvbox.osc.util.parser.SuperParse;
 import com.github.tvbox.osc.util.DefaultConfig;
+import com.github.tvbox.osc.util.ExternalPlayerHelper;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.MD5;
@@ -1358,14 +1359,11 @@ public class PlayFragment extends BaseLazyFragment {
             ToastUtils.showShort("当前是 App 内部代理地址，外部播放器打不开，请先用内置播放器");
             return;
         }
-        // 设置里指定了默认外部播放器：直接用，不再弹选择框
-        int preferType = Hawk.get(HawkConfig.EXTERNAL_PLAYER, 0);
-        if (preferType >= 10) {
-            if (PlayerHelper.getPlayerExist(preferType)) {
-                launchExternalPlayer(preferType);
-                return;
-            }
-            ToastUtils.showShort("默认的 " + PlayerHelper.getPlayerName(preferType) + " 未安装，改为手动选择");
+        // 设置里指定了默认外部播放器（按包名记）：直接用，不再弹选择框
+        String preferPkg = Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "");
+        if (!TextUtils.isEmpty(preferPkg)) {
+            launchExternalPlayerByPackage(preferPkg);
+            return;
         }
         final ArrayList<Integer> externals = new ArrayList<>();
         for (int type : PlayerHelper.getExistPlayerTypes()) {
@@ -1408,6 +1406,41 @@ public class PlayFragment extends BaseLazyFragment {
         } catch (Throwable th) {
             th.printStackTrace();
             ToastUtils.showShort("调用外部播放器失败：" + th.getMessage());
+        }
+    }
+
+    /**
+     * 用设置里指定的外部播放器（按包名）播放当前地址。
+     * 内置适配过的（MX / Reex / Kodi / VLC）走原来的适配器，能带 Referer、能续播；
+     * 其它应用（迅雷、nPlayer、系统播放器等）走通用 ACTION_VIEW。
+     */
+    private void launchExternalPlayerByPackage(String packageName) {
+        try {
+            if (mVodInfo == null || mActivity == null) return;
+            VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
+            String playTitle = mVodInfo.name + " " + vs.name;
+            long progress = getSavedProgress(progressKey);
+            String label = ExternalPlayerHelper.displayName(packageName, Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, ""));
+            String status = ExternalPlayerHelper.open(mActivity, packageName, mCurrentUrl, playTitle,
+                    playSubtitle, mCurrentHeaders, progress);
+            ToastUtils.showShort(externalStatusMessage(status, label));
+        } catch (Throwable th) {
+            th.printStackTrace();
+            ToastUtils.showShort("调用外部播放器失败：" + th.getMessage());
+        }
+    }
+
+    /** 外部播放结果 → 给用户看的一句话（设置页/详情页/失败弹窗共用）。 */
+    private String externalStatusMessage(String status, String label) {
+        switch (status) {
+            case ExternalPlayerHelper.STATUS_OK:
+                return "已用 " + label + " 打开";
+            case ExternalPlayerHelper.STATUS_NO_PLAYER:
+                return "「" + label + "」打不开这个地址，请到设置 → 外部播放器里重选一个";
+            case ExternalPlayerHelper.STATUS_NO_APP:
+                return "设备上没有能播放视频的应用，请先安装 VLC / MX Player 等播放器";
+            default:
+                return "打开外部播放器失败，请重试";
         }
     }
 
@@ -2982,6 +3015,42 @@ public class PlayFragment extends BaseLazyFragment {
         long progress = getSavedProgress(progressKey);
         boolean ok = PlayerHelper.runExternalPlayer(playerType, requireActivity(), url, playTitle, playSubtitle, webHeaderMap, progress);
         ToastUtils.showShort(ok ? "已调用 " + PlayerHelper.getPlayerName(playerType) : "调用失败, 请确认已安装 " + PlayerHelper.getPlayerName(playerType));
+    }
+
+    /**
+     * 用设置里指定的外部播放器（包名）播放当前集数（详情页「外部播放」按钮调用）。
+     * 指定为空时退回到 {@link #playExternal(int)} 的系统选择器。
+     */
+    public void playExternalByPackage(String packageName) {
+        if (TextUtils.isEmpty(packageName)) {
+            playExternal(0);
+            return;
+        }
+        if (mVodInfo == null || mVodInfo.seriesMap.get(mVodInfo.playFlag) == null
+                || mVodInfo.seriesMap.get(mVodInfo.playFlag).size() <= mVodInfo.playIndex) {
+            ToastUtils.showShort("暂无可播放的集数");
+            return;
+        }
+        // 优先使用已解析好的最终地址(预览正在播放时即为当前集的可播放地址)
+        String url = getFinalUrl();
+        if (TextUtils.isEmpty(url)) {
+            // 预览未加载时, 退而使用当前集原始地址(直链源可直接播, 解析源需先播放预览)
+            try {
+                url = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex).url;
+            } catch (Throwable th) {
+            }
+        }
+        if (TextUtils.isEmpty(url)) {
+            ToastUtils.showShort("请先播放预览后再用外部播放器");
+            return;
+        }
+        VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
+        String playTitle = mVodInfo.name + " " + vs.name;
+        long progress = getSavedProgress(progressKey);
+        String label = ExternalPlayerHelper.displayName(packageName, Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, ""));
+        String status = ExternalPlayerHelper.open(requireActivity(), packageName, url, playTitle,
+                playSubtitle, webHeaderMap, progress);
+        ToastUtils.showShort(externalStatusMessage(status, label));
     }
 
     boolean checkVideoFormat(String url) {

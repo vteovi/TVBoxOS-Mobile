@@ -101,7 +101,11 @@ public class HawkConfig {
     public static final String PLAY_INFO_SHOW = "play_info_show";
 
     /**
-     * 外部播放默认使用的播放器：0 每次询问(保持原行为)，10 MX 11 Reex 12 Kodi 13 附近TVBox 14 VLC
+     * 外部播放默认使用的播放器包名（如 org.videolan.vlc）。
+     * 空 = 每次询问（详情页弹系统选择器，播放失败弹窗列已装的播放器）。
+     * 见 {@link ExternalPlayerHelper}
      */
-    public static final String EXTERNAL_PLAYER = "external_player_type";
+    public static final String EXTERNAL_PLAYER_PKG = "external_player_package";
+    /** 上面那个包名对应的应用显示名，只用于设置页/提示文案（应用改名后仍显示选它时的名字） */
+    public static final String EXTERNAL_PLAYER_LABEL = "external_player_label";
 }

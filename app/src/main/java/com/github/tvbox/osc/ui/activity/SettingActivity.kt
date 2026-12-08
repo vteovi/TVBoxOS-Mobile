@@ -22,6 +22,7 @@ import com.github.tvbox.osc.ui.dialog.LiveApiDialog
 import com.github.tvbox.osc.ui.dialog.ResetAppDialog
 import com.github.tvbox.osc.ui.dialog.SelectDialog
 import com.github.tvbox.osc.util.FastClickCheckUtil
+import com.github.tvbox.osc.util.ExternalPlayerHelper
 import com.github.tvbox.osc.util.AppResetHelper
 import com.github.tvbox.osc.util.BackupManager
 import com.github.tvbox.osc.util.FileUtils
@@ -155,7 +156,10 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             HistoryHelper.getHistoryNumName(Hawk.get(HawkConfig.HISTORY_NUM, 0))
         mBinding.tvScaleType.text = PlayerHelper.getScaleName(Hawk.get(HawkConfig.PLAY_SCALE, 0))
         mBinding.tvPlay.text = PlayerHelper.getPlayerName(Hawk.get(HawkConfig.PLAY_TYPE, 0))
-        mBinding.tvExternalPlayer.text = externalPlayerName(Hawk.get(HawkConfig.EXTERNAL_PLAYER, 0))
+        mBinding.tvExternalPlayer.text = ExternalPlayerHelper.displayName(
+            Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "") ?: "",
+            Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, "") ?: ""
+        )
         mBinding.tvRenderType.text =
             PlayerHelper.getRenderName(Hawk.get(HawkConfig.PLAY_RENDER, 0))
 
@@ -450,34 +454,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         // 外部播放默认播放器：选具体播放器后，点「外部播放」直接拉起，不再询问
         mBinding.llExternalPlayer.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
-            val players = externalPlayerOptions()
-            val saved = Hawk.get(HawkConfig.EXTERNAL_PLAYER, 0)
-            val defaultPos = players.indexOf(saved).let { if (it < 0) 0 else it }
-            val dialog = SelectDialog<Int>(this@SettingActivity)
-            dialog.setTip("外部播放默认播放器")
-            dialog.setAdapter(object : SelectDialogInterface<Int?> {
-                override fun click(value: Int?, pos: Int) {
-                    val type = players.getOrNull(pos) ?: 0
-                    Hawk.put(HawkConfig.EXTERNAL_PLAYER, type)
-                    mBinding.tvExternalPlayer.text = externalPlayerName(type)
-                    if (type >= 10) {
-                        ToastUtils.showShort("已设为 ${PlayerHelper.getPlayerName(type)}，点「外部播放」直接使用")
-                    }
-                }
-
-                override fun getDisplay(value: Int?): String {
-                    return externalPlayerName(players.getOrNull(value ?: 0) ?: 0)
-                }
-            }, object : DiffUtil.ItemCallback<Int>() {
-                override fun areItemsTheSame(oldItem: Int, newItem: Int): Boolean {
-                    return oldItem == newItem
-                }
-
-                override fun areContentsTheSame(oldItem: Int, newItem: Int): Boolean {
-                    return oldItem == newItem
-                }
-            }, players, defaultPos)
-            dialog.show()
+            showExternalPlayerPicker()
         }
 
         mBinding.llRender.setOnClickListener { v: View? ->
@@ -869,24 +846,48 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
     }
 
     /**
-     * 「外部播放器」可选列表：第一项固定是「每次询问」，后面是当前已安装的外部播放器。
-     * 如果之前选过的播放器已被卸载，也保留在列表里（显示「未安装」），方便用户改回或重装。
+     * 「外部播放器」选择框：第一项固定是「系统选择器」，后面是设备上**所有**能接住
+     * 视频地址的应用（原生 queryIntentActivities 查出来的，不只 MX/VLC 那几个）。
+     * 按包名记住选择，点「外部播放」时直接调起它。
      */
-    private fun externalPlayerOptions(): ArrayList<Int> {
-        val list = ArrayList<Int>()
-        list.add(0)
-        for (type in PlayerHelper.getExistPlayerTypes()) {
-            if (type >= 10 && !list.contains(type)) list.add(type)
+    private fun showExternalPlayerPicker() {
+        val currentPkg = Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "") ?: ""
+        val currentLabel = Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, "") ?: ""
+        val packages = ArrayList<String>()
+        val labelOf = HashMap<String, String>()
+        packages.add("")
+        labelOf[""] = "系统选择器（每次点「外部播放」时挑应用）"
+        for (player in ExternalPlayerHelper.listVideoPlayers()) {
+            if (packages.contains(player.packageName)) continue
+            packages.add(player.packageName)
+            labelOf[player.packageName] = player.label
         }
-        val saved = Hawk.get(HawkConfig.EXTERNAL_PLAYER, 0)
-        if (saved >= 10 && !list.contains(saved)) list.add(saved)
-        return list
-    }
+        // 选过但设备上已经找不到（卸载了）：仍留一项，让用户看得见并能改回系统选择器
+        if (currentPkg.isNotEmpty() && !packages.contains(currentPkg)) {
+            packages.add(currentPkg)
+            labelOf[currentPkg] = ExternalPlayerHelper.displayName(currentPkg, currentLabel) + " · 当前选择"
+        }
+        val defaultPos = packages.indexOf(currentPkg).let { if (it < 0) 0 else it }
+        val dialog = SelectDialog<String>(this@SettingActivity)
+        dialog.setTip("外部播放器")
+        dialog.setAdapter(object : SelectDialogInterface<String?> {
+            override fun click(value: String?, pos: Int) {
+                dialog.dismiss()
+                val pkg = packages.getOrNull(pos) ?: ""
+                val label = if (pkg.isEmpty()) "" else (labelOf[pkg] ?: "")
+                Hawk.put(HawkConfig.EXTERNAL_PLAYER_PKG, pkg)
+                Hawk.put(HawkConfig.EXTERNAL_PLAYER_LABEL, label)
+                mBinding.tvExternalPlayer.text = ExternalPlayerHelper.displayName(pkg, label)
+                ToastUtils.showShort(
+                    if (pkg.isEmpty()) "已恢复为每次询问" else "已设为 $label，点「外部播放」直接使用"
+                )
+            }
 
-    private fun externalPlayerName(type: Int): String {
-        if (type < 10) return "每次询问"
-        val name = PlayerHelper.getPlayerName(type)
-        return if (PlayerHelper.getPlayerExist(type)) name else "$name（未安装）"
+            override fun getDisplay(value: String?): String {
+                return labelOf[value ?: ""] ?: (value ?: "")
+            }
+        }, SelectDialogAdapter.stringDiff, packages, defaultPos)
+        dialog.show()
     }
 
     private fun getHomeRecName(type: Int): String {
