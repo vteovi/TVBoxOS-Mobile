@@ -165,14 +165,18 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 actions.add(if (item.isTop) "取消置顶" else "置顶")
                 actions.add("重命名")
                 actions.add("复制地址")
-                // 「重新缓存」「删除」无条件显示。以前是条件显示（已缓存才有重新缓存、
-                // 非内置非使用中才有删除），结果长按大多数卡片都看不到这两项，像是没做。
-                // 能不能执行交给方法内部提示，菜单本身保持稳定。
-                actions.add("重新缓存")
-                if (SubsCache.isCached(item.url)) {
-                    actions.add("清除缓存（恢复自动更新）")
+                if (SubsCache.canCache(item.url)) {
+                    if (SubsCache.isCached(item.url)) {
+                        actions.add("重新缓存（更新采集站、爬虫）")
+                        actions.add("清除缓存（恢复自动更新）")
+                    } else {
+                        actions.add("缓存该订阅（切换时直读本地）")
+                    }
                 }
-                actions.add("删除")
+                // 删除从卡片右上角挪到这里：内置和当前使用中的不能删，干脆不显示这一项
+                if (!item.isBuiltIn && !item.isChecked && item.url != mSelectedUrl) {
+                    actions.add("删除订阅")
+                }
                 XPopup.Builder(this)
                     .atView(view.findViewById(R.id.tv_name))
                     .hasShadowBg(false)
@@ -208,10 +212,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                                 ClipboardUtils.copyText(mSubscriptions.get(position).url)
                                 ToastUtils.showLong("已复制")
                             }
-                            // 已缓存过 = 重新下载覆盖；没缓存过 = 首次缓存
-                            "重新缓存" -> cacheSubscription(item, SubsCache.isCached(item.url))
+                            "缓存该订阅（切换时直读本地）" -> cacheSubscription(item, false)
+                            "重新缓存（更新采集站、爬虫）" -> cacheSubscription(item, true)
                             "清除缓存（恢复自动更新）" -> confirmClearCache(item)
-                            "删除" -> deleteSubscription(item)
+                            "删除订阅" -> deleteSubscription(item)
                         }
                     }.show()
                 true
