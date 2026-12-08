@@ -49,6 +49,17 @@ public final class PageSniffer {
             "(?i)(?:https?:)?//[^\\s\"'\\\\<>()\\[\\]{}]+?\\.(?:m3u8|mp4|flv|m4v|mpd)"
                     + "(?:\\?[^\\s\"'\\\\<>()\\[\\]{}]*)?");
 
+    /**
+     * 详情页里指向播放页的链接（苹果CMS 系：{@code /vodplay/12345-1-1.html}）。
+     *
+     * <p>爬虫的 {@code detailContent} 解析失败时，剧集地址会被写成站点根地址；
+     * 详情页里这些 {@code <a href>} 才是真正的播放页，按集号就能拼出来。</p>
+     */
+    private static final Pattern PLAY_HREF = Pattern.compile(
+            "(?i)href\\s*=\\s*[\"']([^\"']*(?:vodplay|/play/|/player/|\\?vid=)[^\"']*)[\"']");
+
+    /** 苹果CMS 的集号：{@code -<sid>-<nid>.html}，nid 是第几集（从 1 开始） */
+    private static final Pattern PLAY_IDS = Pattern.compile("-(\\d{1,6})-(\\d{1,6})\\.html");
     private static final Pattern IFRAME = Pattern.compile(
             "(?i)<iframe[^>]+?src\\s*=\\s*[\"']([^\"']+)[\"']");
 
@@ -94,6 +105,138 @@ public final class PageSniffer {
         }
         String ua = TextUtils.isEmpty(userAgent) ? com.github.tvbox.osc.api.ApiConfig.apiUserAgent() : userAgent;
         fetch(pageUrl, MAX_DEPTH, null, ua, extra, callback);
+    }
+
+    /**
+     * 从详情页出发找直链：详情页 → 播放页 → m3u8/mp4。
+     *
+     * <p>用在「爬虫把每一集的地址写成了站点根地址」这种场景：根地址本身是个导航页，
+     * 里面没有视频；真正的地址在 {@code /vodplay/xxx-1-1.html} 里。
+     * 全程只有 GET，不开 WebView、不点页面上的任何按钮。</p>
+     *
+     * @param detailUrl   详情页地址（形如 {@code https://host/voddetail/12345.html}）
+     * @param episodeIndex 当前要播第几集（从 0 开始），用来挑播放页
+     */
+    public static void sniffDetail(final String detailUrl, String userAgent,
+                                   final HashMap<String, String> extra,
+                                   final int episodeIndex, final Callback callback) {
+        if (TextUtils.isEmpty(detailUrl) || callback == null) {
+            if (callback != null) callback.onNone("没有详情页地址");
+            return;
+        }
+        final String ua = TextUtils.isEmpty(userAgent)
+                ? com.github.tvbox.osc.api.ApiConfig.apiUserAgent() : userAgent;
+        loadHtml(detailUrl, null, ua, extra, new HtmlCallback() {
+            @Override
+            public void onHtml(String html) {
+                List<String> plays = playPages(html, detailUrl);
+                if (plays.isEmpty()) {
+                    callback.onNone("详情页里没有播放页链接");
+                    return;
+                }
+                String playPage = pickPlayPage(plays, episodeIndex);
+                HashMap<String, String> h = new HashMap<>();
+                if (extra != null) h.putAll(extra);
+                // 抓播放页时 Referer 用详情页，像正常点进去一样
+                h.put("Referer", detailUrl);
+                LOG.i("详情页兜底：第 " + (episodeIndex + 1) + " 集 -> " + playPage);
+                sniff(playPage, ua, h, callback);
+            }
+
+            @Override
+            public void onFail(String reason) {
+                callback.onNone("详情页请求失败：" + reason);
+            }
+        });
+    }
+
+    /** 抓一段 HTML（不解析），失败走 onFail */
+    private interface HtmlCallback {
+        void onHtml(String html);
+
+        void onFail(String reason);
+    }
+
+    private static void loadHtml(final String url, final String referer, final String ua,
+                                 final HashMap<String, String> extra,
+                                 final HtmlCallback callback) {
+        final HashMap<String, String> headers = new HashMap<>();
+        if (extra != null) headers.putAll(extra);
+        if (!TextUtils.isEmpty(referer)) headers.put("Referer", referer);
+        if (!TextUtils.isEmpty(ua)) headers.put("User-Agent", ua);
+        try {
+            OkGo.<String>get(url)
+                    .tag(TAG)
+                    .headers(toHttpHeaders(headers))
+                    .execute(new AbsCallback<String>() {
+                        @Override
+                        public String convertResponse(okhttp3.Response response) throws Throwable {
+                            if (response.body() == null) return "";
+                            BufferedSource source = response.body().source();
+                            try {
+                                source.request(MAX_HTML);
+                                return source.buffer().snapshot().utf8();
+                            } finally {
+                                try {
+                                    source.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onSuccess(Response<String> response) {
+                            callback.onHtml(response.body() == null ? "" : response.body());
+                        }
+
+                        @Override
+                        public void onError(Response<String> response) {
+                            super.onError(response);
+                            Throwable th = response.getException();
+                            callback.onFail(th == null ? "未知" : String.valueOf(th.getMessage()));
+                        }
+                    });
+        } catch (Throwable th) {
+            callback.onFail(String.valueOf(th.getMessage()));
+        }
+    }
+
+    /** 详情页里所有播放页链接（去重，保持出现顺序） */
+    static List<String> playPages(String html, String baseUrl) {
+        List<String> result = new ArrayList<>();
+        if (TextUtils.isEmpty(html)) return result;
+        LinkedHashSet<String> set = new LinkedHashSet<>();
+        Matcher matcher = PLAY_HREF.matcher(html.replace("\\/", "/").replace("&amp;", "&"));
+        while (matcher.find() && set.size() < 200) {
+            String abs = resolve(baseUrl, matcher.group(1));
+            if (TextUtils.isEmpty(abs) || abs.equalsIgnoreCase(baseUrl)) continue;
+            set.add(abs);
+        }
+        result.addAll(set);
+        return result;
+    }
+
+    /** 按集号挑播放页：集号对得上的优先，其次线路号小的 */
+    static String pickPlayPage(List<String> plays, int episodeIndex) {
+        String best = null;
+        long bestScore = Long.MAX_VALUE;
+        for (String one : plays) {
+            long score;
+            Matcher m = PLAY_IDS.matcher(one);
+            if (m.find()) {
+                int sid = Integer.parseInt(m.group(1));
+                int nid = Integer.parseInt(m.group(2));
+                int want = episodeIndex + 1;
+                score = (nid == want ? 0L : 100000L) + sid * 1000L + Math.abs(nid - want);
+            } else {
+                score = 100000000L;
+            }
+            if (score < bestScore) {
+                bestScore = score;
+                best = one;
+            }
+        }
+        return best == null ? (plays.isEmpty() ? null : plays.get(0)) : best;
     }
 
     /** 取消所有还在跑的页面抓取 */

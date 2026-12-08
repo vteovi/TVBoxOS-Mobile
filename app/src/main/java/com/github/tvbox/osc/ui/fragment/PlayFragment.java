@@ -1033,6 +1033,53 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     /** 粗判：地址以网页后缀结尾，基本不可能是媒体文件，不必先让播放器白试一遍 */
+    /**
+     * 从爬虫自己的请求记录里找出这一部片的详情页地址。
+     *
+     * <p>苹果CMS 的详情页是 {@code /voddetail/<id>.html}：优先取带当前影片 id 的那条，
+     * 没有就取记录里最后一条非空的详情页请求；记录里一条都没有时，用站点根地址 +
+     * 影片 id 拼一个试试（这是这类站的固定命名）。</p>
+     */
+    private String pickDetailSeed(String siteUrl) {
+        String vodId = mVodInfo == null ? "" : String.valueOf(mVodInfo.id);
+        String lastDetail = "";
+        String matched = "";
+        if (!TextUtils.isEmpty(lastSpiderDiagJson)) {
+            try {
+                org.json.JSONArray req = new org.json.JSONObject(lastSpiderDiagJson).optJSONArray("req");
+                for (int i = 0; req != null && i < req.length(); i++) {
+                    org.json.JSONObject one = req.optJSONObject(i);
+                    if (one == null) continue;
+                    String u = one.optString("u", "");
+                    if (TextUtils.isEmpty(u)) continue;
+                    String lower = u.toLowerCase(java.util.Locale.ROOT);
+                    if (!lower.contains("voddetail") && !lower.contains("/detail")
+                            && !lower.contains("vod/detail")) {
+                        continue;
+                    }
+                    // 0 字节的详情页读不出播放链接，别拿它当起点
+                    if (one.optInt("b", 0) <= 0) continue;
+                    lastDetail = u;
+                    if (!TextUtils.isEmpty(vodId) && u.contains(vodId)) matched = u;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!TextUtils.isEmpty(matched)) return matched;
+        if (!TextUtils.isEmpty(lastDetail)) return lastDetail;
+        if (!TextUtils.isEmpty(vodId) && !TextUtils.isEmpty(siteUrl)) {
+            try {
+                java.net.URI base = new java.net.URI(siteUrl);
+                String host = base.getHost();
+                String scheme = base.getScheme() == null ? "https" : base.getScheme();
+                if (!TextUtils.isEmpty(host)) {
+                    return scheme + "://" + host + "/voddetail/" + vodId + ".html";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return "";
+    }
     private static boolean looksLikeWebPageUrl(String url) {
         if (TextUtils.isEmpty(url)) return false;
         String path = url;
@@ -1839,12 +1886,36 @@ public class PlayFragment extends BaseLazyFragment {
                     } else {
                         mController.showParse(false);
                         final String target = playUrl + url;
-                        // 爬虫给的是网页（.html / 站点根地址）就直接报错，不再折腾：
-                        // 不开网页、不点页面里的按钮、也不猜。页面上点中的十有八九是广告，
-                        // 自动开网页还会让人以为「播放页找错了」，不如把诊断信息摆出来。
+                        // 爬虫给的是网页（.html / 站点根地址）：不开 WebView、不点页面上的按钮，
+                        // 但先让 App 自己把源码读一遍。爬虫的 detailContent 解析失败时会把每一集
+                        // 的地址写成站点根地址，而真正的地址就在 /vodplay/xxx-1-1.html 里，
+                        // 一个 GET 就能拿到，用不着给用户看广告页。
                         if (looksLikeWebPageUrl(target) && !looksLikeMediaUrl(target)) {
                             mCurrentUrl = target;
                             mCurrentHeaders = headers;
+                            final String detailSeed = pickDetailSeed(target);
+                            final HashMap<String, String> sniffHeaders = headers;
+                            if (!TextUtils.isEmpty(detailSeed)) {
+                                setTip("爬虫没给出直链，正在从详情页里找播放地址…", true, false);
+                                PageSniffer.sniffDetail(detailSeed, webUserAgent, sniffHeaders,
+                                        mVodInfo == null ? 0 : mVodInfo.playIndex,
+                                        new PageSniffer.Callback() {
+                                            @Override
+                                            public void onFound(String mediaUrl, HashMap<String, String> mediaHeaders) {
+                                                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                                                LOG.i("详情页兜底拿到直链: " + mediaUrl);
+                                                playUrl(mediaUrl, mediaHeaders);
+                                            }
+
+                                            @Override
+                                            public void onNone(String reason) {
+                                                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                                                showPlaybackErrorDialog("爬虫没有给出可播地址，它返回的是一张网页：\n"
+                                                        + target + "\n\n页面源码兜底：" + reason);
+                                            }
+                                        });
+                                return;
+                            }
                             showPlaybackErrorDialog("爬虫没有给出可播地址，它返回的是一张网页：\n" + target);
                             return;
                         }
