@@ -1358,6 +1358,15 @@ public class PlayFragment extends BaseLazyFragment {
             ToastUtils.showShort("当前是 App 内部代理地址，外部播放器打不开，请先用内置播放器");
             return;
         }
+        // 设置里指定了默认外部播放器：直接用，不再弹选择框
+        int preferType = Hawk.get(HawkConfig.EXTERNAL_PLAYER, 0);
+        if (preferType >= 10) {
+            if (PlayerHelper.getPlayerExist(preferType)) {
+                launchExternalPlayer(preferType);
+                return;
+            }
+            ToastUtils.showShort("默认的 " + PlayerHelper.getPlayerName(preferType) + " 未安装，改为手动选择");
+        }
         final ArrayList<Integer> externals = new ArrayList<>();
         for (int type : PlayerHelper.getExistPlayerTypes()) {
             if (type >= 10) externals.add(type);

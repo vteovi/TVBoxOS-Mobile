@@ -99,4 +99,9 @@ public class HawkConfig {
      * 播放页是否显示播放信息浮层(网速/播放进度/北京时间)
      */
     public static final String PLAY_INFO_SHOW = "play_info_show";
+
+    /**
+     * 外部播放默认使用的播放器：0 每次询问(保持原行为)，10 MX 11 Reex 12 Kodi 13 附近TVBox 14 VLC
+     */
+    public static final String EXTERNAL_PLAYER = "external_player_type";
 }
