@@ -20,17 +20,24 @@ import java.util.List;
 
 public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseViewHolder> {
     /**
-     * 正在切换/预取的那条订阅地址。行内状态优先显示「正在加载…」，
-     * 免得被上一轮的检测结果盖住，看不出当前到底在加载哪一个。
+     * 正在切换/预取的那条订阅地址与它的当前阶段（「正在下载订阅配置…」之类）。
+     * 行内状态优先显示这一段，免得被上一轮的检测结果盖住，也代替了以前顶部那条进度条。
      */
     private String loadingUrl;
+    private String loadingStage;
 
     public SubscriptionAdapter() {
         super(R.layout.item_subscription);
     }
 
-    public void setLoadingUrl(String url) {
+    /**
+     * 设置「这张卡正在加载」的标记。
+     * @param url   正在加载的订阅地址，null = 没有加载中的卡片
+     * @param stage 当前阶段文案（可为空，空了就只显示「正在加载…」）
+     */
+    public void setLoading(String url, String stage) {
         this.loadingUrl = url;
+        this.loadingStage = stage;
     }
 
     @Override
@@ -48,7 +55,7 @@ public class SubscriptionAdapter extends BaseQuickAdapter<Subscription, BaseView
         TextView tvStatus = helper.getView(R.id.tv_status);
         if (loadingUrl != null && loadingUrl.equals(item.getUrl())) {
             tvStatus.setVisibility(View.VISIBLE);
-            tvStatus.setText("正在加载…");
+            tvStatus.setText(TextUtils.isEmpty(loadingStage) ? "正在加载…" : "正在加载… · " + loadingStage);
             tvStatus.setTextColor(ContextCompat.getColor(tvStatus.getContext(), R.color.colorPrimary));
         } else {
             applyCheckStatus(tvStatus, item.getUrl());

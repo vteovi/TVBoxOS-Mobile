@@ -3,12 +3,9 @@ package com.github.tvbox.osc.ui.activity
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.View
-import androidx.core.content.ContextCompat
 import com.blankj.utilcode.util.ClipboardUtils
 import com.blankj.utilcode.util.LogUtils
 import com.blankj.utilcode.util.ToastUtils
@@ -60,9 +57,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     private var pendingLocalChecked = false
     private val checker = SubscriptionChecker.get()
 
-    /** 订阅加载进度：只做非阻塞提示，加载期间列表照常操作 */
-    private val loadHandler = Handler(Looper.getMainLooper())
-    private val hideLoadStatusTask = Runnable { clearLoadStatus() }
+    /**
+     * 订阅加载进度：进度只显示在对应卡片的缓存提示里（不再占标题栏下面一整条），
+     * 这里只保留「哪一轮加载」与「哪个地址在加载」两个标记，加载期间列表照常操作。
+     */
     private var loadRound = 0
     private var loadingUrl: String? = null
     /**
@@ -270,13 +268,14 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         if (manager.isRunning(url)) {
             manager.stop(url)
             mSubscriptionAdapter.notifyDataSetChanged()
-            showLoadStatus("已停止缓存「$name」", false)
+            ToastUtils.showShort("已停止缓存「$name」")
             return
         }
         manager.start(url, name, force) { job ->
             // 页面可能已经销毁（切走了），任务本身还在后台跑，这里只管提示
             if (isFinishing || isDestroyed) return@start
             mSubscriptionAdapter.notifyDataSetChanged()
+            // 进度/结果都看卡片里那行缓存提示，顶部不再单独占一条状态
             if (job.state == SubsCacheManager.STATE_OK) {
                 // 当前正在用的订阅被重新缓存了，回首页要按新缓存重新解析一次
                 if (url == mSelectedUrl) cacheRefreshPending = true
@@ -286,47 +285,18 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                     job.message.isNotEmpty() -> "（${job.message}）"
                     else -> ""
                 }
-                showLoadStatus("「$name」已缓存到本地$detail", false)
+                ToastUtils.showShort("「$name」已缓存到本地$detail")
             } else {
-                showLoadStatus("「$name」缓存失败：${job.message}", false, true)
+                ToastUtils.showLong("「$name」缓存失败：${job.message}")
             }
         }
         mSubscriptionAdapter.notifyDataSetChanged()
-        updateCacheStatusBar()
     }
 
-    /**
-     * 状态条显示当前所有缓存任务。
-     *
-     * <p>缓存任务在应用级单例里跑，可以同时有多条；这里汇总成一句话，
-     * 免得两个订阅一起缓存时状态条来回跳。</p>
-     */
-    private fun updateCacheStatusBar() {
-        if (isFinishing || isDestroyed) return
-        val running = SubsCacheManager.get().runningJobs()
-        if (running.isEmpty()) return
-        val names = running.take(3).joinToString("、") { job ->
-            job.name.ifEmpty { "未命名订阅" }
-        }
-        val more = if (running.size > 3) " 等 ${running.size} 个" else ""
-        val stage = running.firstOrNull { it.stage.isNotEmpty() }?.stage.orEmpty()
-        val text = buildString {
-            append("正在缓存 ")
-            append(names)
-            append(more)
-            if (stage.isNotEmpty()) {
-                append(" · ")
-                append(stage)
-            }
-        }
-        showLoadStatus(text, true)
-    }
-
-    /** 缓存任务状态变化（主线程）：刷新卡片与状态条 */
+    /** 缓存任务状态变化（主线程）：只刷新卡片，进度就显示在卡片自己的缓存提示里 */
     private fun onCacheJobChanged() {
         if (isFinishing || isDestroyed) return
         mSubscriptionAdapter.notifyDataSetChanged()
-        updateCacheStatusBar()
     }
 
     private fun confirmClearCache(subscription: Subscription) {
@@ -340,7 +310,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 SubsCache.clear(url)
                 if (url == mSelectedUrl) cacheRefreshPending = false
                 mSubscriptionAdapter.notifyDataSetChanged()
-                showLoadStatus("已清除「$name」的本地缓存", false)
+                ToastUtils.showShort("已清除「$name」的本地缓存")
             }
             .show()
     }
@@ -369,7 +339,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                 detail.isEmpty() -> "「$name」不可用"
                 else -> "「$name」不可用：$detail"
             }
-            showLoadStatus(text, false, !ok)
+            // 结果也走卡片里的状态行（可用/不可用），这里只补一句轻提示
+            ToastUtils.showShort(text)
             refreshCheckStatus()
         })
         if (!started) {
@@ -589,10 +560,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     }
 
     /**
-     * 切到某个订阅后开始预取它的配置与爬虫，并给一条非阻塞的进度提示。
+     * 切到某个订阅后开始预取它的配置与爬虫。
      *
-     * 不用弹窗：进度只占标题栏下面一条，加载期间列表照常能滚动、能点别的订阅，
-     * 也能继续检测订阅。再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。
+     * <p>进度不再占标题栏下面那条：加载阶段与缓存进度都显示在**这张卡片自己的**
+     * 状态行/缓存提示里，列表照常能滚动、能点别的订阅，也能继续检测订阅。
+     * 再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。</p>
      */
     private fun startSubscriptionPrefetch(subscription: Subscription) {
         val url = subscription.url ?: return
@@ -600,71 +572,44 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         // 缓存过并标记为只读本地的订阅：切过去直接用本地配置，这一步不该再联网
         if (SubsCache.isOffline(url)) {
             loadingUrl = null
-            mSubscriptionAdapter.setLoadingUrl(null)
+            mSubscriptionAdapter.setLoading(null, null)
             mSubscriptionAdapter.notifyDataSetChanged()
             val info = SubsCache.shortInfo(url)
-            showLoadStatus(
-                "「${displayName(subscription)}」使用本地缓存" + if (info.isEmpty()) "" else "（$info）",
-                false
+            ToastUtils.showShort(
+                "「${displayName(subscription)}」使用本地缓存" + if (info.isEmpty()) "" else "（$info）"
             )
             return
         }
         if (!isRemoteSubscription(url)) {
             // 本地/内置订阅没有下载成本，不需要进度提示
             loadingUrl = null
-            mSubscriptionAdapter.setLoadingUrl(null)
-            clearLoadStatus()
+            mSubscriptionAdapter.setLoading(null, null)
+            mSubscriptionAdapter.notifyDataSetChanged()
             return
         }
         loadingUrl = url
-        mSubscriptionAdapter.setLoadingUrl(url)
+        mSubscriptionAdapter.setLoading(url, null)
         mSubscriptionAdapter.notifyDataSetChanged()
-        showLoadStatus("正在加载「${displayName(subscription)}」…", true)
         ApiConfig.get().prefetchConfig(url, object : ApiConfig.PrefetchCallback {
             override fun onPrefetchProgress(stage: String) {
                 if (round != loadRound) return
-                showLoadStatus("「${displayName(subscription)}」$stage", true)
+                mSubscriptionAdapter.setLoading(url, stage)
+                mSubscriptionAdapter.notifyDataSetChanged()
             }
 
             override fun onPrefetchDone(success: Boolean, message: String) {
                 if (round != loadRound) return
                 loadingUrl = null
-                mSubscriptionAdapter.setLoadingUrl(null)
+                mSubscriptionAdapter.setLoading(null, null)
                 mSubscriptionAdapter.notifyDataSetChanged()
                 if (success) {
                     val detail = if (TextUtils.isEmpty(message)) "" else "（$message）"
-                    showLoadStatus("「${displayName(subscription)}」已加载完成$detail", false)
+                    ToastUtils.showShort("「${displayName(subscription)}」已加载完成$detail")
                 } else {
-                    showLoadStatus("「${displayName(subscription)}」加载失败：$message", false, true)
+                    ToastUtils.showLong("「${displayName(subscription)}」加载失败：$message")
                 }
             }
         })
-    }
-
-    /** 刷新标题栏下方的加载状态条（running=true 显示滚动进度条，false 显示结果后自动收起） */
-    private fun showLoadStatus(text: String, running: Boolean, error: Boolean = false) {
-        if (isFinishing || isDestroyed) return
-        loadHandler.removeCallbacks(hideLoadStatusTask)
-        mBinding.llLoadStatus.visibility = View.VISIBLE
-        mBinding.pbLoad.visibility = if (running) View.VISIBLE else View.GONE
-        mBinding.tvLoadStatus.text = text
-        val colorRes = when {
-            error -> R.color.red
-            running -> R.color.text_sub_foreground
-            else -> R.color.check_ok
-        }
-        mBinding.tvLoadStatus.setTextColor(ContextCompat.getColor(this, colorRes))
-        if (!running) {
-            // 结束那一句只停留几秒，别一直占位置；失败提示多留一会儿便于看清原因
-            loadHandler.postDelayed(hideLoadStatusTask, if (error) 6000 else 2500)
-        }
-    }
-
-    private fun clearLoadStatus() {
-        loadHandler.removeCallbacks(hideLoadStatusTask)
-        if (isFinishing || isDestroyed) return
-        mBinding.llLoadStatus.visibility = View.GONE
-        mBinding.pbLoad.visibility = View.GONE
     }
 
     /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
@@ -773,14 +718,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         checker.restore()
         // 已经删掉的订阅不该继续占着统计数字
         checker.retainResults(mSubscriptions.mapNotNull { it.url })
-        // 回到页面时先清掉上一轮的状态条（可能还停着「正在缓存」，其实早就跑完了）
-        clearLoadStatus()
         checker.addListener(this)
         SubsCacheManager.get().addListener(cacheListener)
         refreshCheckStatus()
-        // 页面重建后，把还在跑的缓存任务重新显示出来
+        // 页面重建后，把还在跑的缓存任务重新显示出来（进度在卡片里，顶部不再有状态条）
         mSubscriptionAdapter.notifyDataSetChanged()
-        updateCacheStatusBar()
         // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
         if (!checker.isRunning && checker.isResultPending) {
             checker.consumeResult()
@@ -1169,7 +1111,6 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
-        loadHandler.removeCallbacksAndMessages(null)
         // 检测请求不打 tag、也不在这里取消：离开页面后它还要继续跑完
     }
 }
