@@ -1,13 +1,15 @@
 package com.github.tvbox.osc.util.py;
 
 import android.content.Context;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 
 import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
-import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.UA;
 
@@ -16,6 +18,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
@@ -59,10 +62,19 @@ public final class NativePythonEngine {
      */
     public static volatile long lastExtractMillis = 0L;
 
+    /**
+     * 最近一次初始化失败的原因（空字符串表示没失败过）。
+     *
+     * <p>Chaquopy 的 Python.start 一旦失败会打上「不可重试」标记，之后所有调用都报
+     * 「Python startup previously failed」，真正的原因只出现在第一次。所以这里把
+     * 第一次的原始异常留下来，设置页和爬虫加载失败提示都用它，不用让用户去抓 logcat。</p>
+     */
+    public static volatile String lastError = "";
+
     private NativePythonEngine() {
     }
 
-    /** 设备上是否带得动内置运行时（APK 里是否有 CPython 的 .so）。 */
+    /** 设备上是否带得动内置运行时。 */
     public static boolean isAvailable() {
         if (Python.isStarted()) return true;
         Boolean cached = nativeAvailable;
@@ -75,22 +87,27 @@ public final class NativePythonEngine {
         }
     }
 
+    /**
+     * 判断 APK 里是否带了 CPython。
+     *
+     * <p>不能用 {@code nativeLibraryDir} 列举 so 来判断：AGP 8 默认
+     * {@code extractNativeLibs=false}，so 是直接从 APK 映射的，那个目录可能是空的，
+     * 会误判成「没打包」而把所有 Python 源挡在外面。这里只按设备 ABI 判断，
+     * 真的加载不了会在 {@link Python#start} 时报出具体原因。</p>
+     */
     private static Boolean detectNativeRuntime() {
         try {
-            Context ctx = App.getInstance();
-            if (ctx == null) return Boolean.TRUE;
-            File dir = new File(ctx.getApplicationInfo().nativeLibraryDir);
-            File[] files = dir.listFiles();
-            if (files == null) return Boolean.TRUE;
-            for (File file : files) {
-                String name = file.getName();
-                if (name.startsWith("libpython3") && name.endsWith(".so")) return Boolean.TRUE;
+            String[] abis = Build.SUPPORTED_ABIS;
+            if (abis != null) {
+                for (String abi : abis) {
+                    if ("arm64-v8a".equals(abi) || "armeabi-v7a".equals(abi)) return Boolean.TRUE;
+                }
+                return Boolean.FALSE;
             }
-            return Boolean.FALSE;
-        } catch (Throwable th) {
-            // 取不到包信息时按可用处理：真不可用会在初始化时报错，不影响其它源
-            return Boolean.TRUE;
+        } catch (Throwable ignored) {
         }
+        // 取不到 ABI 信息时按可用处理：真不可用会在初始化时报错，不影响其它源
+        return Boolean.TRUE;
     }
 
     /** 运行时是否已完成初始化（设置页用来显示状态）。 */
@@ -154,37 +171,165 @@ public final class NativePythonEngine {
         synchronized (INIT_LOCK) {
             if (runtimeReady) return;
             if (!isAvailable()) {
-                throw new IOException("设备上没有可用的内置 CPython 运行时（.so 未打包）");
+                throw remember(new IOException("设备上没有可用的内置 CPython 运行时（ABI 不在打包范围）"));
             }
             long started = SystemClock.elapsedRealtime();
             try {
-                if (!Python.isStarted()) {
-                    Python.start(new AndroidPlatform(ctx.getApplicationContext()));
-                }
+                startPython(ctx);
                 PyObject module = Python.getInstance().getModule("tvbox_bridge");
                 // Android 上 tempfile 默认指向不可写目录，给 Python 一个 App 私有目录
                 File home = new File(ctx.getCacheDir(), "py-tmp");
                 //noinspection ResultOfMethodCallIgnored
                 home.mkdirs();
-                JSONObject cfg = parseEnvelope(
-                        utf8(module.callAttr("configure", home.getAbsolutePath(), "").toString()));
+                String cacert = extractCacert(ctx, home);
+                JSONObject cfg = parseEnvelope(utf8(
+                        module.callAttr("configure", home.getAbsolutePath(), cacert).toString()));
                 if (!cfg.optBoolean("ok", false)) {
                     throw new IOException("内置 Python 初始化失败："
                             + cfg.optString("error", "unknown"));
                 }
-                // 预热：把 requests / shims 的导入成本从「第一次 detailContent」挪到这里
-                module.callAttr("warm_up");
+                // 预热：把 requests / shims 的导入成本从「第一次 detailContent」挪到这里。
+                // 预热只是优化，失败不该让整个运行时判死（之前这里会把源直接干掉）。
+                try {
+                    module.callAttr("warm_up");
+                } catch (Throwable warmError) {
+                    LOG.i(TAG, "Python 预热导入失败（不影响后续调用）：" + describe(warmError));
+                }
                 bridge = module;
                 runtimeReady = true;
                 lastExtractMillis = 0L;
                 lastInitMillis = SystemClock.elapsedRealtime() - started;
+                lastError = "";
                 LOG.i(TAG, "Python 运行时就绪（Chaquopy " + cfg.optString("python")
                         + "），耗时 " + lastInitMillis + "ms");
             } catch (Throwable th) {
                 bridge = null;
-                if (th instanceof IOException) throw (IOException) th;
-                throw new IOException("内置 Python 初始化失败：" + th, th);
+                throw remember(th instanceof IOException
+                        ? (IOException) th
+                        : new IOException("内置 Python 初始化失败：" + describe(th), th));
             }
+        }
+    }
+
+    /**
+     * 启动 CPython。
+     *
+     * <p>统一在**主线程**做 {@code Python.start}：Chaquopy 的 AndroidPlatform 初始化
+     * 会碰 AssetManager / Looper，主线程是最稳的路径；而且它一旦失败会被打上
+     * 「不可重试」标记，不能拿后台线程去赌。调用方在别的线程时切过去等它做完再回来。</p>
+     */
+    private static void startPython(Context ctx) throws IOException {
+        if (Python.isStarted()) return;
+        final Context app = ctx.getApplicationContext();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                Python.start(new AndroidPlatform(app));
+            } catch (Throwable th) {
+                throw new IOException("Python 运行时启动失败：" + describe(th), th);
+            }
+            return;
+        }
+        final Object lock = new Object();
+        final Throwable[] error = new Throwable[1];
+        final boolean[] done = new boolean[1];
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
+            } catch (Throwable th) {
+                error[0] = th;
+            } finally {
+                synchronized (lock) {
+                    done[0] = true;
+                    lock.notifyAll();
+                }
+            }
+        });
+        synchronized (lock) {
+            long deadline = SystemClock.elapsedRealtime() + 15_000L;
+            while (!done[0]) {
+                long left = deadline - SystemClock.elapsedRealtime();
+                if (left <= 0) throw new IOException("Python 运行时启动超时（主线程 15s 未完成）");
+                try {
+                    lock.wait(Math.min(left, 200L));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Python 运行时启动被中断", interrupted);
+                }
+            }
+        }
+        if (error[0] != null) {
+            throw new IOException("Python 运行时启动失败：" + describe(error[0]), error[0]);
+        }
+    }
+
+    /**
+     * 把 Chaquopy 自带的 CA 包复制到可读的真实路径再交给 Python。
+     *
+     * <p>Chaquopy 把 {@code cacert.pem} 放在 assets 里，Python 侧的 certifi 在 .imy 归档
+     * 里，{@code os.path.isfile(certifi.where())} 会为 false，结果 requests 拿不到根证书，
+     * 所有 https 请求都会 SSLCertVerificationError。复制一份出来给 ssl 用最稳。</p>
+     */
+    private static String extractCacert(Context ctx, File home) {
+        File target = new File(home, "cacert.pem");
+        try (InputStream in = ctx.getAssets().open("chaquopy/cacert.pem")) {
+            byte[] data = readAll(in);
+            if (data.length == 0) return "";
+            if (target.isFile() && target.length() == data.length) return target.getAbsolutePath();
+            try (FileOutputStream out = new FileOutputStream(target)) {
+                out.write(data);
+            }
+            return target.getAbsolutePath();
+        } catch (Throwable th) {
+            LOG.i(TAG, "导出 CA 证书失败（改用系统默认）：" + describe(th));
+            return "";
+        }
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int read;
+        while ((read = in.read(chunk)) > 0) buffer.write(chunk, 0, read);
+        return buffer.toByteArray();
+    }
+
+    /** 记录首次失败原因并落一份到外部目录，方便用户直接把文件发出来。 */
+    private static IOException remember(IOException error) {
+        if (TextUtils.isEmpty(lastError)) lastError = describe(error);
+        LOG.i(TAG, "Python 运行时初始化失败：" + lastError);
+        return error;
+    }
+
+    private static String describe(Throwable th) {
+        if (th == null) return "unknown";
+        StringBuilder sb = new StringBuilder();
+        Throwable cursor = th;
+        int depth = 0;
+        while (cursor != null && depth < 4) {
+            if (depth > 0) sb.append(" <- ");
+            String message = cursor.getMessage();
+            sb.append(cursor.getClass().getSimpleName());
+            if (!TextUtils.isEmpty(message)) sb.append(": ").append(message);
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return sb.toString();
+    }
+
+    /** 运行时自检：给设置页用，返回一行可读状态（含失败原因）。 */
+    public static String selfCheck(Context ctx) {
+        if (!isAvailable()) return "设备 ABI 不在打包范围（只带 arm64-v8a / armeabi-v7a）";
+        try {
+            ensureRuntimeInitialized(ctx);
+            PyObject module = requireBridge();
+            Object info = module.callAttr("info");
+            return info == null ? "已就绪" : info.toString();
+        } catch (Throwable th) {
+            String detail = describe(th);
+            if (!TextUtils.isEmpty(lastError) && !lastError.contains(detail)) {
+                detail = lastError + " | " + detail;
+            }
+            return "不可用：" + detail;
         }
     }
 
@@ -205,10 +350,9 @@ public final class NativePythonEngine {
     private static byte[] errorEnvelope(String prefix, Throwable th) {
         JSONObject out = new JSONObject();
         try {
-            String message = th == null ? "" : th.getMessage();
-            String detail = th == null ? "" : th.getClass().getSimpleName();
+            String detail = describe(th);
             out.put("ok", false);
-            out.put("error", prefix + (TextUtils.isEmpty(message) ? "：" + detail : "：" + message));
+            out.put("error", prefix + (TextUtils.isEmpty(detail) ? "" : "：" + detail));
         } catch (Throwable ignored) {
         }
         return utf8(out.toString());
@@ -273,6 +417,7 @@ public final class NativePythonEngine {
         }
         if (target.startsWith("http://") || target.startsWith("https://")) {
             File dir = new File(ctx.getCacheDir(), "python-spiders/" + sha16(siteKey + ":" + target));
+            //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
             File file = new File(dir, "spider.py");
             long age = System.currentTimeMillis() - file.lastModified();
@@ -329,6 +474,7 @@ public final class NativePythonEngine {
     }
 
     private static void writeBytes(File dst, byte[] data) throws IOException {
+        //noinspection ResultOfMethodCallIgnored
         dst.getParentFile().mkdirs();
         try (FileOutputStream fos = new FileOutputStream(dst)) {
             fos.write(data);

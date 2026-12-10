@@ -305,16 +305,19 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             }
             ToastUtils.showShort("正在初始化 Python 运行时，稍候…")
             Thread {
-                try {
-                    NativePythonEngine.ensureRuntimeInitialized(this@SettingActivity)
-                    runOnUiThread {
-                        refreshPythonStatus()
-                        ToastUtils.showShort("Python 运行时初始化完成")
-                    }
-                } catch (th: Throwable) {
-                    runOnUiThread {
-                        refreshPythonStatus()
-                        ToastUtils.showShort("初始化失败：" + (th.message ?: th.javaClass.simpleName))
+                // selfCheck 会把失败原因带回来（含 Chaquopy 首次启动的原始异常），
+                // 弹窗里可长按复制，不用再让用户去抓 logcat
+                val result = NativePythonEngine.selfCheck(this@SettingActivity)
+                runOnUiThread {
+                    refreshPythonStatus()
+                    if (result.startsWith("不可用")) {
+                        androidx.appcompat.app.AlertDialog.Builder(this@SettingActivity)
+                            .setTitle("Python 运行时不可用")
+                            .setMessage(result)
+                            .setPositiveButton("知道了", null)
+                            .show()
+                    } else {
+                        ToastUtils.showShort("Python 运行时就绪")
                     }
                 }
             }.start()
@@ -748,6 +751,7 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         mBinding.tvPythonStatus.text = when {
             !NativePythonEngine.isAvailable() -> "未内置"
             NativePythonEngine.isRuntimeReady() -> "已就绪"
+            NativePythonEngine.lastError.isNotEmpty() -> "初始化失败（点击查看原因）"
             else -> "点击初始化"
         }
     }

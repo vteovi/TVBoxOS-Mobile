@@ -53,9 +53,56 @@ public class PyLoader {
                 return spider;
             } catch (Throwable th) {
                 LOG.e("PyLoader", th);
+                reportFailureOnce(key, th);
             }
         }
         return new SpiderNull();
+    }
+
+    /**
+     * Python 源加载失败时给用户一次可见提示。
+     *
+     * <p>以前异常只写 logcat，界面上表现为「这个源没内容 / 识别不了」，用户完全无从下手。
+     * 运行时级别的失败（初始化、缺模块）每个源都会撞上，只提示第一次，并把完整原因
+     * 落一份到应用外部目录，方便直接把文件发出来定位。</p>
+     */
+    private static final java.util.concurrent.atomic.AtomicBoolean FAILURE_SHOWN =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static void reportFailureOnce(String key, Throwable th) {
+        String reason = th == null ? "unknown" : String.valueOf(th.getMessage());
+        writeFailureFile(key, th);
+        if (!FAILURE_SHOWN.compareAndSet(false, true)) return;
+        final String text = reason.isEmpty()
+                ? "Python 源加载失败，详见设置 → 播放诊断"
+                : "Python 源加载失败：" + (reason.length() > 160 ? reason.substring(0, 160) + "…" : reason);
+        try {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(
+                    () -> com.blankj.utilcode.util.ToastUtils.showShort(text));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 完整堆栈写一份到 getExternalFilesDir，用户能直接用文件管理器取。 */
+    private static void writeFailureFile(String key, Throwable th) {
+        try {
+            com.github.tvbox.osc.base.App app = com.github.tvbox.osc.base.App.getInstance();
+            if (app == null) return;
+            java.io.File dir = app.getExternalFilesDir(null);
+            if (dir == null) return;
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            java.io.File out = new java.io.File(dir, "python-error.txt");
+            StringBuilder sb = new StringBuilder();
+            sb.append("time: ").append(new java.util.Date()).append('\n');
+            sb.append("site: ").append(key).append('\n');
+            sb.append("runtime: ").append(NativePythonEngine.lastError).append('\n');
+            sb.append("detail: ").append(th == null ? "" : android.util.Log.getStackTraceString(th));
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                fos.write(sb.toString().getBytes("UTF-8"));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**

@@ -408,12 +408,44 @@ def _java_http_send(request, stream=False, timeout=None):
     return resp
 
 
+class _ChaquopyNetShim:
+    """把 Chaquopy 的 Java 静态方法包装成旧 JNI 模块的 _tvbox_net.request(bytes) 形状。
+
+    <p>旧的 C 桥叫 _tvbox_net，入参出参都是 UTF-8 字节。Chaquopy 下不再有 C 扩展，
+    改成 jclass("...JavaHttpBridge").request(json) 直接调 Java，这里做一层适配，
+    上层 _java_http_send 一行都不用改。</p>
+    """
+
+    def __init__(self, bridge):
+        self._bridge = bridge
+
+    def request(self, payload):
+        text = payload.decode("utf-8") if isinstance(payload, (bytes, bytearray)) else str(payload)
+        raw = self._bridge.request(text)
+        if raw is None:
+            raise IOError("bridge returned nothing")
+        return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+
+
+def _load_net_bridge():
+    """优先用旧的 JNI 模块（桌面端 / 老包），没有就走 Chaquopy 的 Java 桥。"""
+    try:
+        import _tvbox_net as net_module  # noqa: F401
+        return net_module
+    except Exception:
+        pass
+    try:
+        from java import jclass  # Chaquopy 内置模块
+        return _ChaquopyNetShim(jclass("com.github.tvbox.osc.util.py.JavaHttpBridge"))
+    except Exception:
+        return None
+
+
 def _install_java_http_bridge():
     """把 requests 的所有请求切到 Java OkHttp；桥不可用就保持原样。"""
     global _JAVA_HTTP_READY, _tvbox_net
-    try:
-        import _tvbox_net as _net_module
-    except Exception:
+    _net_module = _load_net_bridge()
+    if _net_module is None:
         _JAVA_HTTP_READY = False
         return False
     _tvbox_net = _net_module
