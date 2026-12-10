@@ -10,7 +10,7 @@ fi
 tag_name="${1:?Usage: sync_release_metadata.sh [--skip-version-check] vX.Y.Z}"
 version="${tag_name#v}"
 repository="${GITHUB_REPOSITORY:-vteovi/TVBoxOS-Mobile}"
-app_version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle)
+app_version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle | tr -d '\r')
 
 if [[ "$tag_name" != v* || ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
   echo "Expected a tag in the form vX.Y.Z, got: $tag_name" >&2
