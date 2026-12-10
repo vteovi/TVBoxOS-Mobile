@@ -321,7 +321,7 @@ class _BridgeRaw:
         pass
 
 
-def _java_http_send(request, stream=False, timeout=None):
+def _java_http_send(request, stream=False, timeout=None, verify=True):
     """把 PreparedRequest 交给 Java OkHttp，返回一个 requests.Response。"""
     import requests
     import requests.structures
@@ -376,6 +376,9 @@ def _java_http_send(request, stream=False, timeout=None):
         "b": body_b64,
         "t": seconds,
         "r": bool(getattr(request, "_tvbox_allow_redirects", True)),
+        # 脚本显式 verify=False 时必须让桥也跳过证书校验：盗版站证书过期/自签是常态，
+        # 以前这里无视 verify，等于把所有这类站都挡在门外
+        "v": bool(verify),
     }
     if _tvbox_net is None:
         raise IOError("bridge not ready")
@@ -484,7 +487,7 @@ def _install_java_http_bridge():
         if not _JAVA_HTTP_READY:
             return _native()
         try:
-            resp = _java_http_send(request, stream=stream, timeout=timeout)
+            resp = _java_http_send(request, stream=stream, timeout=timeout, verify=verify)
             _BRIDGE_FAILS = 0
             return resp
         except Exception as exc:

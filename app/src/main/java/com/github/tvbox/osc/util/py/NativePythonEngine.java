@@ -30,11 +30,11 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * 内置 CPython 运行时（Chaquopy 插件装配，Python 3.11）。
+ * 内置 CPython 运行时（Chaquopy 插件装配，Python 3.8，对齐 fongmi/catvod 源生态）。
  *
  * <p>TVBox 生态里的 Python 爬虫源（{@code "type": 3} 且 {@code api} 指向 {@code .py}）
  * 依赖真实的 requests / 标准库，脚本在 QuickJS 里跑不起来。运行时由
- * {@code com.chaquo.python} 插件在构建期打进 APK（libpython3.11.so + stdlib 的
+ * {@code com.chaquo.python} 插件在构建期打进 APK（libpython3.8.so + stdlib 的
  * .imy 归档 + pip 依赖），启动时 {@link Python#start} 直接用 zipimport 从 APK 读取，
  * 不再解压到私有目录。</p>
  *
@@ -365,11 +365,77 @@ public final class NativePythonEngine {
             .followSslRedirects(true)
             .build();
 
+    /**
+     * 不校验证书的脚本下载客户端。
+     *
+     * <p>fongmi 那边下 .py 用的是 {@code requests.get(url, verify=False)}，所以
+     * 证书过期、自签、证书链不全的源站照样能拉到脚本。我们之前一律按系统证书校验，
+     * 这类地址直接 IOException，表现就是「这个 Python 源识别不了」——连脚本都没下来。
+     * 正常请求失败时用这个再试一次。</p>
+     */
+    private static volatile OkHttpClient SCRIPT_CLIENT_INSECURE;
+
+    /** 脚本下载用的 trust-all manager（OkHttp 的 sslSocketFactory 第二个参数必须是它）。 */
+    private static final javax.net.ssl.X509TrustManager SCRIPT_TRUST_ALL =
+            new javax.net.ssl.X509TrustManager() {
+                @Override
+                public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                    return new java.security.cert.X509Certificate[0];
+                }
+            };
+
+    private static OkHttpClient insecureScriptClient() {
+        OkHttpClient client = SCRIPT_CLIENT_INSECURE;
+        if (client != null) return client;
+        synchronized (NativePythonEngine.class) {
+            if (SCRIPT_CLIENT_INSECURE == null) {
+                javax.net.ssl.SSLSocketFactory factory;
+                try {
+                    javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+                    ctx.init(null, new javax.net.ssl.TrustManager[]{SCRIPT_TRUST_ALL},
+                            new java.security.SecureRandom());
+                    factory = ctx.getSocketFactory();
+                } catch (Throwable th) {
+                    factory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+                }
+                SCRIPT_CLIENT_INSECURE = SCRIPT_CLIENT.newBuilder()
+                        .sslSocketFactory(factory, SCRIPT_TRUST_ALL)
+                        .hostnameVerifier((hostname, session) -> true)
+                        .build();
+            }
+            return SCRIPT_CLIENT_INSECURE;
+        }
+    }
+
     /** 抓取 .py 脚本源码；返回网页（说明被拦截或需要登录）时报错而不是把 HTML 当脚本执行。 */
     static String fetchScriptSource(String url) throws IOException {
+        try {
+            return fetchScriptSource(url, SCRIPT_CLIENT);
+        } catch (IOException first) {
+            // 证书类问题（过期/自签/链不全）在盗版源站上极常见，跳过校验再试一次。
+            // 已经拿到 HTTP 响应体的情况不重试：那是站点内容问题，重试没意义。
+            if (!(first.getCause() instanceof java.security.cert.CertificateException)
+                    && !(first.getCause() instanceof javax.net.ssl.SSLHandshakeException)
+                    && !(first.getCause() instanceof javax.net.ssl.SSLException)) {
+                throw first;
+            }
+            LOG.i(TAG, "脚本地址证书校验失败，跳过校验重试：" + first.getMessage());
+            return fetchScriptSource(url, insecureScriptClient());
+        }
+    }
+
+    private static String fetchScriptSource(String url, OkHttpClient client) throws IOException {
         Request.Builder builder = new Request.Builder().url(url).get();
         builder.header("User-Agent", UA.randomOne());
-        try (Response response = SCRIPT_CLIENT.newCall(builder.build()).execute()) {
+        try (Response response = client.newCall(builder.build()).execute()) {
             ResponseBody body = response.body();
             String code = body == null ? "" : body.string();
             if (!response.isSuccessful()) {

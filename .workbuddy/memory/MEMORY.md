@@ -36,7 +36,8 @@
 - `GONE`→`VISIBLE` 的 RecyclerView 常被量成 0 尺寸且 `requestLayout()` 无效 → 用 `INVISIBLE` + 强制重排（v2.33.3 选集空白）。
 - `DslTabLayout.currentItemIndex` 重建期是 -1 → 取当前 tab 兜底读 `ViewPager.currentItem`，`onBackPressed` 用 `getOrNull()`。
 - 异步回调判 `isFinishing()||isDestroyed()`；Android14+ 动态广播需 EXPORTED，PendingIntent 需 IMMUTABLE。
-- **内置 Python 运行时（assets/python-native）解压戳记已含 versionCode**：改 `android_runner.py`/`site-packages.zip` 必须升版本号才生效（2.54.2 前戳记只有手写常量，导致几版修复空转）。出包后用 `unzip -p apk assets/python-native/android_runner.py | grep` 校验再交付。
+- **Python 运行时 = Chaquopy 16.1.0 + Python 3.8**（3.11 会让 fongmi 老源 ImportError）。pip 依赖走 chaquo.com **预编译 wheel**，不需要本地 NDK（`lxml/etree.so`、`Crypto/Cipher/_raw_aes.so` 都是下载的）。`base/spider.py` 必须保持 fongmi 超集（`regStr(src,reg)`、`postJson`、`xpText`、`loadModule`），否则源解析全空。出包后 `unzip -l apk | grep libpython` 校验版本。
+- **Chaquopy `generateRequirements` 偶发 exit 1**（pip 已 Successfully installed 之后），单独重跑该 task 即可，不是配置错误。
 - 搜索热词：腾讯 hot_search **已下线** → 内置 `arrays.xml` 兜底 + 豆瓣 `j/search_subjects` 增强。
 
 ## 用户偏好

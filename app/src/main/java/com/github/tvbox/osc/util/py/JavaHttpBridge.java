@@ -52,6 +52,38 @@ public final class JavaHttpBridge {
             .followSslRedirects(false)
             .build();
 
+    /**
+     * 不校验证书的 trust manager：源脚本写 {@code verify=False} 时套上去。
+     *
+     * <p>盗版站的证书十有八九是过期、自签或证书链不全的，fongmi 那套之所以能跑，
+     * 就是因为脚本自己传了 verify=False。以前桥一律按系统证书校验，脚本说什么都没用，
+     * 这些站全部走不通，表现为「源识别不了」。</p>
+     */
+    private static final javax.net.ssl.X509TrustManager TRUST_ALL = new javax.net.ssl.X509TrustManager() {
+        @Override
+        public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+        }
+
+        @Override
+        public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+        }
+
+        @Override
+        public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+            return new java.security.cert.X509Certificate[0];
+        }
+    };
+
+    private static javax.net.ssl.SSLSocketFactory trustAllFactory() {
+        try {
+            javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+            ctx.init(null, new javax.net.ssl.TrustManager[]{TRUST_ALL}, new java.security.SecureRandom());
+            return ctx.getSocketFactory();
+        } catch (Throwable th) {
+            return (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+        }
+    }
+
     private JavaHttpBridge() {
     }
 
@@ -111,7 +143,14 @@ public final class JavaHttpBridge {
             }
 
             boolean follow = in.optBoolean("r", true);
-            OkHttpClient client = (follow ? CLIENT_FOLLOW : CLIENT_NO_FOLLOW).newBuilder()
+            boolean verify = in.optBoolean("v", true);
+            OkHttpClient.Builder clientBuilder =
+                    (follow ? CLIENT_FOLLOW : CLIENT_NO_FOLLOW).newBuilder();
+            if (!verify) {
+                clientBuilder.sslSocketFactory(trustAllFactory(), TRUST_ALL)
+                        .hostnameVerifier((hostname, session) -> true);
+            }
+            OkHttpClient client = clientBuilder
                     .connectTimeout(Math.max(5, seconds), TimeUnit.SECONDS)
                     .readTimeout(Math.max(5, seconds), TimeUnit.SECONDS)
                     .build();

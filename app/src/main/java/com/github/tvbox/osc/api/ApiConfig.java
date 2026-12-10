@@ -88,7 +88,7 @@ public class ApiConfig {
 
     private JarLoader jarLoader = new JarLoader();
     private JsLoader jsLoader = new JsLoader();
-    /** 内置 CPython 3.11 执行的 .py 爬虫源（与 jar / js 并列的第三种） */
+    /** 内置 CPython 3.8 执行的 .py 爬虫源（与 jar / js 并列的第三种） */
     private com.github.tvbox.osc.util.py.PyLoader pyLoader = new com.github.tvbox.osc.util.py.PyLoader();
 
     /** 接口请求的默认 UA（原版 TVBox 用的就是它） */
@@ -1661,7 +1661,7 @@ public class ApiConfig {
     public Spider getCSP(SourceBean sourceBean) {
         boolean js = sourceBean.getApi().endsWith(".js") || sourceBean.getApi().contains(".js?");
         if (js) return jsLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
-        // .py 源交给内置 CPython 3.11 运行时执行；jar 源仍然走 jarLoader（有些 py 源会顺带配 jar，
+        // .py 源交给内置 CPython 3.8 运行时执行；jar 源仍然走 jarLoader（有些 py 源会顺带配 jar，
         // 但 api 指向 .py 时脚本才是真入口，jar 只是历史残留）
         if (com.github.tvbox.osc.util.py.PyLoader.isPython(sourceBean.getApi())) {
             return pyLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt());

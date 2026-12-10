@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Python 源加载器：与 JarLoader / JsLoader 并列的第三种爬虫。
  *
  * <p>命中条件：{@code api} 以 {@code .py} 结尾（忽略 ?query）。脚本由内置
- * CPython 3.11 执行，实例按 key 缓存，代理请求按 {@code do=py} + siteKey 回查。</p>
+ * CPython 3.8 执行，实例按 key 缓存，代理请求按 {@code do=py} + siteKey 回查。</p>
  */
 public class PyLoader {
 
