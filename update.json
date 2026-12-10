@@ -1,6 +1,5 @@
 {
-  "version": "2.45.3",
-  "apk_url": "https://gh-proxy.com/https://github.com/vteovi/TVBoxOS-Mobile/releases/download/v2.45.3/TVBox-Mobile-v2.45.3-arm64v8.apk",
-  "apk_url_armv7a": "https://gh-proxy.com/https://github.com/vteovi/TVBoxOS-Mobile/releases/download/v2.45.3/TVBox-Mobile-v2.45.3-armv7a.apk",
-  "changelog": "**修复「点数据源一直提示『数据源未加载』、想换源却换不了」**\n版本号 2.45.2/421 → 2.45.3/422"
+  "version": "2.66.6",
+  "apk_url": "https://gh-proxy.com/https://github.com/vteovi/TVBoxOS-Mobile/releases/download/v2.66.6/TVBox-Mobile-v2.66.6-arm64v8.apk",
+  "apk_url_armv7a": "https://gh-proxy.com/https://github.com/vteovi/TVBoxOS-Mobile/releases/download/v2.66.6/TVBox-Mobile-v2.66.6-armv7a.apk"
 }
