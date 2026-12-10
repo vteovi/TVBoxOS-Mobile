@@ -8,13 +8,17 @@
     android:gravity="center_horizontal"
     tools:context=".ui.activity.SubscriptionActivity">
 
+    <!-- 高度必须写死：ImmersionBar 的 titleBar() 只在 height 是具体值时才把状态栏高度
+         补进 LayoutParams；wrap_content 时只加 paddingTop，标题会被整体下推，
+         上方空出一大块。45dp 与设置页保持一致。 -->
     <com.hjq.bar.TitleBar
         android:id="@+id/title_bar"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="45dp"
         android:background="@android:color/transparent"
         app:title="订阅管理"
         app:titleGravity="start"
+        app:titleHorizontalPadding="16dp"
         app:leftIcon="@null"
         app:rightIcon="@drawable/ic_add_24"
         >
