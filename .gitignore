@@ -103,3 +103,6 @@ lint/tmp/
 /*.zip
 # Python 运行时构建缓存（大文件，不入库）
 /tools/python-android/
+# Python 源码目录（Chaquopy）编译产物
+__pycache__/
+*.pyc

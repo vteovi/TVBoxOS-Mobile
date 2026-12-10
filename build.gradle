@@ -17,6 +17,12 @@ buildscript {
     dependencies {
         classpath "com.android.tools.build:gradle:8.5.2"
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+        // Chaquopy：官方 CPython for Android 集成。本项目以前是手工把 target 里的
+        // libpython3.11.so 拆进 jniLibs、把 stdlib/site-packages 打成 assets zip、
+        // 首次启动解压到私有目录，再配一层自写 JNI 桥；改成插件后这些全由它管，
+        // 依赖用 pip 声明，改 C 代码也不用再手工 NDK 重编。
+        // 16.1.0 支持 AGP 7.0-8.13、Python 3.8-3.13，本项目 AGP 8.5.2 正好在范围内。
+        classpath "com.chaquo.python:gradle:16.1.0"
 
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files

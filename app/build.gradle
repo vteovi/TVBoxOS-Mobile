@@ -1,5 +1,7 @@
 apply plugin: 'com.android.application'
-apply plugin: 'org.jetbrains.kotlin.android'
+apply plugin: 'org.jetbrains.kotlin.android'
+// CPython 运行时由 Chaquopy 插件负责：so、stdlib、site-packages 全自动装配
+apply plugin: 'com.chaquo.python'
 
 def tvBoxSigningStore = rootProject.file('TVBoxOSC.jks')
 def tvBoxKeyAlias = System.getenv('TVBOX_KEY_ALIAS') ?: 'TVBoxOSC'
@@ -14,8 +16,8 @@ android {
         applicationId 'com.github.tvbox.osc.mobile'
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 459
-        versionName '2.65.0'
+        versionCode 460
+        versionName '2.66.0'
         multiDexEnabled true
         //设置room的Schema的位置
         javaCompileOptions {
@@ -24,6 +26,20 @@ android {
             }
         }
 
+        // Python 运行时：版本与之前手工集成的保持一致（3.11.17），
+        // android_runner.py 里用到的语法不用改。
+        // 只装纯 Python 包：lxml / pycryptodome / ujson 这类 C 扩展需要交叉编译，
+        // 首次构建会拖很久且容易失败；runner 里本来就有纯 Python 的 AES 与 HTML 解析
+        // shim 兜底，先保持功能对等，后续需要再加。
+        python {
+            version "3.11"
+            pip {
+                install "requests"
+                install "pyaes"
+                install "beautifulsoup4"
+            }
+        }
+
         // CPU 架构不在这里统一过滤：由下面的 productFlavors 各自指定（arm64v8 / armv7a）
     }
 
