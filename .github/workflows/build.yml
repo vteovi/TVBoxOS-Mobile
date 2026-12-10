@@ -41,7 +41,7 @@ jobs:
 
       - name: Read app version
         id: version
-        run: echo "version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle | tr -d '\r')" >> "$GITHUB_OUTPUT"
 
       # 有签名密钥就出可直接覆盖安装的 release 包；没有就先出 debug 包，方便先跑通流程
       - name: Restore signing key
@@ -174,7 +174,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           version="${TAG_NAME#v}"
-          app_version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle)
+          app_version=$(sed -nE "s/^[[:space:]]*versionName '([^']+)'/\1/p" app/build.gradle | tr -d '\r')
           if [ "$app_version" != "$version" ]; then
             echo "::error::Tag ${TAG_NAME} does not match app version ${app_version}"
             exit 1
