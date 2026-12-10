@@ -447,6 +447,67 @@
                 </LinearLayout>
 
 
+                <!-- 外部播放默认播放器：选了具体播放器后，点「外部播放」不再询问，直接拉起该播放器 -->
+                <LinearLayout
+                    android:id="@+id/llExternalPlayer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/dp_60"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="40dp"
+                    android:paddingVertical="10dp"
+                    android:foreground="?android:selectableItemBackground">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="外部播放器"
+                            android:textColor="@color/text_foreground"
+                            android:textSize="16sp"/>
+
+                        <TextView
+                            android:id="@+id/tvExternalPlayerHint"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:layout_marginEnd="12dp"
+                            android:ellipsize="end"
+                            android:maxLines="2"
+                            android:text="选中后点「外部播放」直接用它打开，不再询问"
+                            android:textColor="@color/text_sub_foreground"
+                            android:textSize="11sp"/>
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvExternalPlayer"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:ellipsize="end"
+                        android:maxWidth="150dp"
+                        android:singleLine="true"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"
+                        tools:text="系统选择器" />
+
+                    <ImageView
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.75"
+                        android:src="@drawable/icon_pre"
+                        app:tint="@color/text_foreground"/>
+                </LinearLayout>
+
+
                 <LinearLayout
                     android:id="@+id/llVideoPurify"
                     android:layout_width="match_parent"
@@ -798,6 +859,46 @@
 
 
                 <LinearLayout
+                    android:id="@+id/llPython"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_60"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="40dp"
+                    android:foreground="?android:selectableItemBackground">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Python 爬虫运行时"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="16sp"/>
+
+                    <Space
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1" />
+
+                    <TextView
+                        android:id="@+id/tvPythonStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="内置 CPython 3.11"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"/>
+
+                    <ImageView
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.75"
+                        android:src="@drawable/icon_pre"
+                        app:tint="@color/text_foreground"/>
+                </LinearLayout>
+
+
+                <LinearLayout
                     android:id="@+id/llHistoryNum"
                     android:layout_width="match_parent"
                     android:layout_height="@dimen/dp_60"
@@ -837,6 +938,43 @@
                         app:tint="@color/text_foreground"/>
                 </LinearLayout>
 
+
+                <LinearLayout
+                    android:id="@+id/llApiUa"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_60"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="40dp"
+                    android:foreground="?android:selectableItemBackground">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="接口 User-Agent"
+                        android:textColor="@color/text_foreground"
+                        android:textSize="16sp"/>
+
+                    <TextView
+                        android:id="@+id/tvApiUa"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/text_sub_foreground"
+                        android:textSize="14sp"/>
+
+                    <ImageView
+                        android:layout_width="26dp"
+                        android:layout_height="26dp"
+                        android:layout_gravity="center"
+                        android:alpha="0.75"
+                        android:src="@drawable/icon_pre"
+                        app:tint="@color/text_foreground"/>
+                </LinearLayout>
 
             </LinearLayout>
 

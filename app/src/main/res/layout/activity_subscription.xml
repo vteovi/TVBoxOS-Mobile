@@ -8,15 +8,32 @@
     android:gravity="center_horizontal"
     tools:context=".ui.activity.SubscriptionActivity">
 
+    <!-- 标题栏高度写死 45dp（ImmersionBar 只在 height 为具体值时才把状态栏高度补进
+         LayoutParams）。标题不用 TitleBar 自带的 title/titleGravity：start 会把内置
+         TextView 的 vertical gravity 丢掉，文字被压到栏底并裁切；这里放一个自己的
+         TextView，用 center_vertical 与右侧图标强制同一行。 -->
     <com.hjq.bar.TitleBar
         android:id="@+id/title_bar"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="45dp"
         android:background="@android:color/transparent"
-        app:title="订阅管理"
         app:leftIcon="@null"
         app:rightIcon="@drawable/ic_add_24"
         >
+
+        <TextView
+            android:id="@+id/tv_page_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="start|center_vertical"
+            android:layout_marginStart="16dp"
+            android:layout_marginLeft="16dp"
+            android:gravity="center_vertical"
+            android:singleLine="true"
+            android:text="订阅管理"
+            android:textColor="?android:attr/textColorPrimary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
 
         <ImageView
             android:id="@+id/iv_use_tip"
@@ -47,40 +64,6 @@
             android:padding="5dp"
             android:src="@drawable/ic_check_circle" />
     </com.hjq.bar.TitleBar>
-    <!-- 切换订阅时的加载进度：非阻塞提示，进度条只占标题栏下面一条，列表照常可以操作 -->
-    <LinearLayout
-        android:id="@+id/ll_load_status"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginStart="10dp"
-        android:layout_marginLeft="10dp"
-        android:layout_marginTop="2dp"
-        android:layout_marginEnd="10dp"
-        android:layout_marginRight="10dp"
-        android:orientation="vertical"
-        android:visibility="gone"
-        tools:visibility="visible">
-
-        <ProgressBar
-            android:id="@+id/pb_load"
-            style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="match_parent"
-            android:layout_height="3dp"
-            android:indeterminate="true"
-            android:indeterminateTint="@color/colorPrimary"
-            android:progressTint="@color/colorPrimary" />
-
-        <TextView
-            android:id="@+id/tv_load_status"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:ellipsize="end"
-            android:singleLine="true"
-            android:textColor="@color/text_sub_foreground"
-            android:textSize="12sp"
-            tools:text="正在加载「欧歌」：正在下载订阅配置…" />
-    </LinearLayout>
 
     <LinearLayout
         android:id="@+id/ll_check_status"
@@ -137,8 +120,7 @@
 
 
     <androidx.recyclerview.widget.RecyclerView
-        android:background="@drawable/bg_large_round_gray"
-        android:layout_margin="10dp"
+        android:layout_margin="4dp"
         android:id="@+id/rv"
         android:layout_width="match_parent"
         android:layout_height="0dp"

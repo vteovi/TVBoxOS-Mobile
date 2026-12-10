@@ -15,6 +15,8 @@ public class HawkConfig {
     public static final String SUBSCRIPTIONS_CHECK = "api_check_result";
     /** 上一次订阅检测的完成时间与耗时，格式 "完成时间,耗时" */
     public static final String SUBSCRIPTIONS_CHECK_TIME = "api_check_time";
+    /** 订阅本地缓存记录（JSON 数组，元素含 url/cachedAt/sourceCount/jarUrl/offline） */
+    public static final String SUBS_CACHE = "subs_cache_record";
     public static final String LIVE_HISTORY = "live_history";
     public static final String EPG_HISTORY = "epg_history";
     public static final String HOME_API = "home_api";
@@ -26,6 +28,8 @@ public class HawkConfig {
     public static final String PLAY_SCALE = "play_scale"; //0 texture 2
     public static final String PLAY_TIME_STEP = "play_time_step"; //0 texture 2
     public static final String DOH_URL = "doh_url";
+    /** 接口请求用的 User-Agent，空 = 默认 okhttp/3.15（部分源站按 UA 白名单放行） */
+    public static final String API_UA = "api_ua";
     /**
      * 0 豆瓣热播 1 数据源推荐 2 关闭主页
      */
@@ -95,4 +99,13 @@ public class HawkConfig {
      * 播放页是否显示播放信息浮层(网速/播放进度/北京时间)
      */
     public static final String PLAY_INFO_SHOW = "play_info_show";
+
+    /**
+     * 外部播放默认使用的播放器包名（如 org.videolan.vlc）。
+     * 空 = 每次询问（详情页弹系统选择器，播放失败弹窗列已装的播放器）。
+     * 见 {@link ExternalPlayerHelper}
+     */
+    public static final String EXTERNAL_PLAYER_PKG = "external_player_package";
+    /** 上面那个包名对应的应用显示名，只用于设置页/提示文案（应用改名后仍显示选它时的名字） */
+    public static final String EXTERNAL_PLAYER_LABEL = "external_player_label";
 }

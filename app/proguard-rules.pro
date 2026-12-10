@@ -230,3 +230,7 @@
   public static * bind(android.view.View);
 }
 
+
+# Python 侧通过 jclass("com.github.tvbox.osc.util.py.JavaHttpBridge") 反射调用，
+# 混淆开着时不能把它当无用类删掉
+-keep class com.github.tvbox.osc.util.py.JavaHttpBridge { public static *; }

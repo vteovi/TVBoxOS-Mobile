@@ -1,5 +1,7 @@
 apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.android'
+// CPython 运行时由 Chaquopy 插件负责：so、stdlib、site-packages 全自动装配
+apply plugin: 'com.chaquo.python'
 
 def tvBoxSigningStore = rootProject.file('TVBoxOSC.jks')
 def tvBoxKeyAlias = System.getenv('TVBOX_KEY_ALIAS') ?: 'TVBoxOSC'
@@ -14,13 +16,41 @@ android {
         applicationId 'com.github.tvbox.osc.mobile'
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 422
-        versionName '2.45.3'
+        versionCode 466
+        versionName '2.66.6'
         multiDexEnabled true
         //设置room的Schema的位置
         javaCompileOptions {
             annotationProcessorOptions {
                 arguments = ["room.schemaLocation": "$projectDir/schemas".toString()]
+            }
+        }
+
+        // Python 运行时。
+        //
+        // 版本必须对齐 fongmi/catvod 系（3.8）：主流 .py 源都是照着那套环境写的，
+        // 3.10 起被移除的 collections.Mapping / Iterable 之类在老源里到处都是，
+        // 3.11 下会直接 ImportError，源就「识别不了」。
+        //
+        // 依赖也按那套补齐。Chaquopy 的 pip 是从 chaquo.com 的仓库下**预编译 wheel**，
+        // 不需要本地 NDK 交叉编译（lxml / pycryptodome / ujson 都是直接下）。
+        // 之前只装 requests 是误判，导致大量源 import lxml / Crypto / pyquery 时失败。
+        python {
+            version "3.8"
+            pip {
+                install "requests"
+                install "lxml"
+                install "ujson"
+                // pyquery 2.x 要 cssselect>=1.5，而 chaquo 仓库里 3.8 能用的只有 1.2.0，
+                // 所以锁回 1.4.3（参考项目同版本，源里用到的 API 都在）
+                install "pyquery==1.4.3"
+                install "cssselect==1.2.0"
+                install "jsonpath"
+                install "cachetools"
+                install "pycryptodome"
+                install "beautifulsoup4"
+                // 纯 Python 的 AES 兜底：pycryptodome 万一没装上，shim 还能用
+                install "pyaes"
             }
         }
 

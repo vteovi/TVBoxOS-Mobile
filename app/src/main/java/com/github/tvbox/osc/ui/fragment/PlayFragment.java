@@ -14,8 +14,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
+import android.os.SystemClock;
 import android.text.TextUtils;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -27,6 +30,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceError;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.ImageView;
@@ -40,6 +44,10 @@ import androidx.lifecycle.Observer;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.DiffUtil;
 
+import com.github.tvbox.osc.util.MediaProbe;
+import com.github.tvbox.osc.util.PageSniffer;
+import com.github.tvbox.osc.util.SniffRule;
+import com.github.tvbox.osc.util.SniffRules;
 import com.github.tvbox.osc.util.Utils;
 import com.blankj.utilcode.util.LogUtils;
 import com.blankj.utilcode.util.RegexUtils;
@@ -76,6 +84,7 @@ import com.github.tvbox.osc.ui.dialog.SubtitleDialog;
 import com.github.tvbox.osc.util.AdBlocker;
 import com.github.tvbox.osc.util.parser.SuperParse;
 import com.github.tvbox.osc.util.DefaultConfig;
+import com.github.tvbox.osc.util.ExternalPlayerHelper;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.MD5;
@@ -219,6 +228,24 @@ public class PlayFragment extends BaseLazyFragment {
                         stopParse();
                         errorWithRetry("嗅探错误", false);
                         break;
+                    case MSG_SNIFF_TIMEOUT:
+                        sniffTimeoutTask.run();
+                        break;
+                    case MSG_SNIFF_COLLECT:
+                        runSniffScript(SNIFF_COLLECT_JS, true);
+                        break;
+                    case MSG_SUPERPARSE_WEB:
+                        // json 解析器到这个点还没出结果就报错，不再打开 web 解析器聚合页。
+                        // 那个聚合页里全是各家的解析站页面（多数满屏广告），
+                        // 打开了还得用户自己去点播放按钮，点了也未必对 —— 不如直接说清楚。
+                        if (isAdded() && !playErrorDialogShowing) {
+                            showPlaybackErrorDialog("所有解析接口都没有解析出可播地址。\n"
+                                    + "常见原因：解析接口失效、站点换了取流方式，或者这个站的播放页需要特定解析器。");
+                        }
+                        break;
+                    case MSG_SNIFF_GIVEUP:
+                        sniffGiveUpTask.run();
+                        break;
                 }
                 return false;
             }
@@ -291,7 +318,10 @@ public class PlayFragment extends BaseLazyFragment {
 
             @Override
             public void errReplay() {
-                // 先自动重试一次（只重试，不换播放器、绝不自动拉起外部播放器）
+                // Exo 认不出容器时先换 IJK（FFmpeg 内核）再放一次：AVI/RMVB/WMV/MPEG-PS
+                // 这类容器 Exo 根本没有解析器，原样重试几次也是同一个结果。
+                if (autoFallbackToIjk()) return;
+                // 其余情况先自动重试一次（只重试，不换播放器、绝不自动拉起外部播放器）
                 if (autoRetry()) return;
                 if (!isAdded()) return;
                 final String detail = buildPlaybackErrorDetail();
@@ -299,7 +329,7 @@ public class PlayFragment extends BaseLazyFragment {
                 LOG.i("play error: " + detail.replace("\n", " | "));
                 requireActivity().runOnUiThread(() -> {
                     setTip("播放失败，点此查看详情", false, true);
-                    showPlaybackErrorDialog(detail);
+                    probeThenShowPlaybackError(detail);
                 });
             }
 
@@ -698,14 +728,564 @@ public class PlayFragment extends BaseLazyFragment {
         if (TextUtils.isEmpty(err))
             err = "播放器没有返回具体错误，多见于地址失效、缺少 Referer/UA，或协议不被支持";
         sb.append("\n错误：").append(err);
+        if (PlayerError.getCode() == 3002) {
+            // 3002 最容易被误读成「源挂了」：其实要么是 Exo 没有这种容器的解析器，
+            // 要么是这个地址根本没返回视频（网页/JSON 错误页、链接过期、需要 Referer/UA）
+            sb.append("\n说明：Exo 没有这个文件的容器解析器（AVI、RMVB、WMV、MPEG-PS 等），")
+                    .append("或者这个地址返回的其实是网页/错误页（缺 Referer/UA、链接过期）。")
+                    .append("已自动试过 IJK；仍失败可点「换个内置播放器」或「用外部播放器打开」。");
+        }
         if (!TextUtils.isEmpty(mCurrentUrl)) {
-            String u = mCurrentUrl;
-            if (u.length() > 220) u = u.substring(0, 220) + "…";
-            sb.append("\n地址：").append(u);
+            // 不截断：这个地址用户要拿去别处排查/贴给别人，截一半等于没用
+            sb.append("\n地址：").append(mCurrentUrl);
         }
         if (mCurrentUrl != null && mCurrentUrl.startsWith("proxy://"))
             sb.append("\n提示：这是 App 内部代理地址，外部播放器打不开");
         return sb.toString();
+    }
+
+    /**
+     * 容器/内核类失败时，先抓一眼地址返回的内容再弹窗。
+     *
+     * <p>Exo 的 3002、IJK 的 -10000 都只说「内核没认出这份数据」，分不清是容器没有解析器，
+     * 还是地址返回的其实是网页/JSON。探测只取前 512 字节，结果直接写进弹窗，
+     * 这样「为什么播不了」当场就有答案，不用再猜。</p>
+     */
+    private void probeThenShowPlaybackError(final String detail) {
+        final String url = mCurrentUrl;
+        final int code = PlayerError.getCode();
+        if (addressProbing || !MediaProbe.canProbe(url) || !needsAddressProbe(code)) {
+            showPlaybackErrorDialog(detail);
+            return;
+        }
+        addressProbing = true;
+        final HashMap<String, String> headers = mCurrentHeaders;
+        setTip("正在检查这个地址返回了什么…", true, true);
+        new Thread(() -> {
+            final MediaProbe.Result probe = MediaProbe.probe(url, headers);
+            if (!isAdded()) return;
+            requireActivity().runOnUiThread(() -> {
+                addressProbing = false;
+                final String full = detail + "\n" + probe.text;
+                // 地址返回的是网页：Exo 报 3002、IJK 报 -10000 都是必然的，
+                // 换内核永远不会有用，直接开网页嗅探去页面里取真实直链
+                // 探测到返回的是网页：不再自动把用户拉去看网页（多数是广告页，点了也播不了），
+                // 先把「错误 + 探测结论 + 完整地址」弹出来，想试嗅探由用户在弹窗里自己点
+                webUrl = url;
+                playErrorCanSniff = probe.webPage;
+                setTip("播放失败，点此查看详情", false, true);
+                showPlaybackErrorDialog(full);
+            });
+        }, "play-address-probe").start();
+    }
+
+    /**
+     * 用 WebView 打开这个网页，嗅探它真正发出的视频请求。
+     *
+     * <p>爬虫把「网页播放页」当成播放地址返回时，探测结果一定是 text/html。两个内核拿到的
+     * 都是一份 HTML，所以 Exo 3002、IJK -10000 都只是同一件事的两种说法。OK影视 能播，
+     * 是因为它遇到这种地址会开 WebView 嗅探，从页面里抓出 m3u8/mp4 直链。这里补上同一条路。</p>
+     *
+     * <p>页面自带 Referer/UA/Cookie 时沿用它们（{@code checkIsVideo} 会把嗅探到的请求头一起
+     * 交给播放器），很多视频托管站缺 Referer 就回 403。</p>
+     *
+     * @param pendingDetail 嗅探前的失败详情，嗅探也没成功时拼进弹窗
+     * @return false 表示这个地址已经嗅探过（或不可嗅探），调用方继续走原来的失败提示
+     */
+    private boolean startWebSniff(String url, String pendingDetail) {
+        if (TextUtils.isEmpty(url) || !MediaProbe.canProbe(url)) return false;
+        if (url.equals(sniffedUrl)) return false;
+        sniffedUrl = url;
+        sniffPendingDetail = pendingDetail == null ? "" : pendingDetail;
+        // 诊断清零：嗅探失败时要能说清「页面到底加载成什么样、拦到了什么」
+        sniffActive = true;
+        sniffPageLoaded = false;
+        sniffPageError = "";
+        sniffInterceptCount = 0;
+        sniffAdCount = 0;
+        sniffFilterCount = 0;
+        sniffSuspects.clear();
+        // 嗅探要真的加载页面（HTML+JS）。播放器那套 UA（okhttp/x）会被网页直接回绝、
+        // 只给一个空壳，所以只要不是浏览器 UA 就换成桌面 Chrome（源站自己给了 webview 专用 UA 时保留）
+        if (TextUtils.isEmpty(webUserAgent)
+                || !webUserAgent.toLowerCase(java.util.Locale.ROOT).contains("mozilla")) {
+            webUserAgent = com.github.tvbox.osc.util.parser.Utils.UaWinChrome;
+        }
+        // spider 常在 header 里塞播放器 UA，WebView 会拿它覆盖 settings 里的 UA，
+        // 等于白换。这里复制一份去掉 UA 给 WebView 用，原 headers 不动（播放还要用）
+        if (webHeaderMap != null && !webHeaderMap.isEmpty()) {
+            HashMap<String, String> sniffHeaders = new HashMap<>(webHeaderMap);
+            Iterator<String> it = sniffHeaders.keySet().iterator();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (k != null && k.equalsIgnoreCase("User-Agent")) it.remove();
+            }
+            webHeaderMap = sniffHeaders;
+        }
+        webUrl = url;
+        // 规则状态按页面算：新页面重新查一次规则，上一页没跑完的脚本/点击作废
+        sniffRule = null;
+        sniffPageGen = 0;
+        sniffRuleScriptDone = false;
+        initParseLoadFound();
+        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+        mHandler.postDelayed(sniffTimeoutTask, SNIFF_TIMEOUT_MS);
+        setTip("这个地址返回的是网页，正在用网页嗅探找真实视频地址…", true, false);
+        loadWebView(url);
+        // 关键：WebView 平时是 1x1 的隐形窗口，很多播放器检测不到可视区域就不初始化，
+        // 播放按钮也点不动。嗅探时展开成可见全屏，用户能自己点（OK影视 这类源也要手动点）
+        showSniffWindow();
+        LOG.i("地址是网页，改用网页嗅探: " + url);
+        return true;
+    }
+
+    /**
+     * 20 秒还没抓到：不急着判失败。
+     *
+     * <p>这类页面本来就要人点一下播放（OK影视 播同一个源也要手动点），所以先把提示改成
+     * 「请点一下播放按钮」，页面保持可操作，再给 90 秒；用户点下去就能被抓到。</p>
+     */
+    private final Runnable sniffTimeoutTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded() || !sniffActive) return;
+            setTip("还没抓到播放地址：请点一下播放窗口里的播放按钮（按返回键退出）", false, true);
+            if (sniffHintView != null) {
+                sniffHintView.setText("请点一下播放窗口里的播放按钮，抓到地址会自动开始播放 · 按返回键退出");
+            }
+            mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+            mHandler.sendEmptyMessageDelayed(MSG_SNIFF_GIVEUP, SNIFF_GIVEUP_MS);
+        }
+    };
+
+    /** 真的放弃：收起页面，把诊断写进失败弹窗 */
+    private final Runnable sniffGiveUpTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded() || !sniffActive) return;
+            sniffActive = false;
+            hideSniffWindow();
+            stopLoadWebView(false);
+            setTip("播放失败，点此查看详情", false, true);
+            String extra = "\n说明：这个地址返回的是网页，已经打开页面并等待点击播放，仍没抓到可播的直链。"
+                    + "\n常见原因：需要登录/过验证（滑块、Cloudflare），或视频走的是加密播放器；"
+                    + "\n可先用「用外部播放器打开」验证地址本身，或换一个源。";
+            String diag = "\n" + sniffDiagText();
+            showPlaybackErrorDialog((sniffPendingDetail.isEmpty() ? "" : sniffPendingDetail + "\n")
+                    + extra.trim() + diag);
+        }
+    };
+
+    /** 把嗅探用的 WebView 展开成可见全屏，让用户能自己点播放按钮 */
+    private void showSniffWindow() {
+        if (!isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            if (mSysWebView == null) return;
+            ViewGroup.LayoutParams lp = mSysWebView.getLayoutParams();
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            mSysWebView.setLayoutParams(lp);
+            mSysWebView.setBackgroundColor(0xFF000000);
+            mSysWebView.setFocusable(true);
+            mSysWebView.setFocusableInTouchMode(true);
+            mSysWebView.requestFocus();
+            sniffWindowShown = true;
+            showSniffHint("正在网页嗅探：请点一下播放窗口里的播放按钮");
+        });
+    }
+
+    /** 收起嗅探页面，恢复成 1x1 的隐形窗口 */
+    private void hideSniffWindow() {
+        if (!isAdded()) return;
+        requireActivity().runOnUiThread(() -> {
+            sniffWindowShown = false;
+            if (sniffHintView != null) sniffHintView.setVisibility(View.GONE);
+            if (mSysWebView == null) return;
+            ViewGroup.LayoutParams lp = mSysWebView.getLayoutParams();
+            lp.width = 1;
+            lp.height = 1;
+            mSysWebView.setLayoutParams(lp);
+            mSysWebView.setFocusable(false);
+            mSysWebView.setFocusableInTouchMode(false);
+        });
+    }
+
+    /** 顶部提示条：WebView 展开后会盖住播放器自带的提示，得单独给一句话 */
+    private void showSniffHint(String text) {
+        try {
+            float density = getResources().getDisplayMetrics().density;
+            if (sniffHintView == null) {
+                TextView tv = new TextView(mContext);
+                tv.setTextColor(0xFFFFFFFF);
+                tv.setTextSize(14);
+                tv.setGravity(android.view.Gravity.CENTER);
+                tv.setBackgroundColor(0xCC000000);
+                int p = (int) (12 * density);
+                tv.setPadding(p, (int) (8 * density), p, (int) (8 * density));
+                android.widget.FrameLayout.LayoutParams flp =
+                        new android.widget.FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                flp.gravity = android.view.Gravity.TOP;
+                flp.topMargin = (int) (48 * density);
+                requireActivity().addContentView(tv, flp);
+                sniffHintView = tv;
+            }
+            sniffHintView.setText(text);
+            sniffHintView.setVisibility(View.VISIBLE);
+            sniffHintView.bringToFront();
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
+
+    /** 当前页面命中的订阅规则；null 表示这个站没有规则，嗅探时不做任何自动操作 */
+    private SniffRule sniffRule;
+    /** 页面代号：每次 onPageFinished 递增，用来废弃上一页还没跑完的规则脚本/点击 */
+    private int sniffPageGen = 0;
+    /** 规则里的 script 只在当前页面跑一次 */
+    private boolean sniffRuleScriptDone = false;
+    /** 规则点击：元素还没出现时重试的次数与间隔（与 Fongmi 的 WebViewClicker 一致） */
+    private static final int SNIFF_CLICK_ATTEMPTS = 20;
+    private static final long SNIFF_CLICK_RETRY_MS = 250L;
+    private static final long SNIFF_CLICK_UP_MS = 50L;
+
+    /** 这个页面的 host 命中了哪条订阅规则 */
+    private SniffRule sniffRuleFor(String url) {
+        try {
+            if (TextUtils.isEmpty(url)) return null;
+            String host = android.net.Uri.parse(url).getHost();
+            return SniffRules.forHost(host);
+        } catch (Throwable th) {
+            return null;
+        }
+    }
+
+    /** 在嗅探页面上跑一段脚本；collect=true 时把读到的媒体地址交给播放器 */
+    private void runSniffScript(String script, Boolean collect) {
+        if (!sniffActive || mSysWebView == null || !isAdded()) return;
+        try {
+            mSysWebView.evaluateJavascript(script, value -> {
+                if (collect == null || !collect || !sniffActive) return;
+                if (TextUtils.isEmpty(value) || "null".equals(value) || "[]".equals(value)) return;
+                try {
+                    org.json.JSONArray arr = new org.json.JSONArray(value);
+                    for (int i = 0; i < arr.length(); i++) {
+                        String u = arr.optString(i, "");
+                        if (!MediaProbe.canProbe(u) || !looksLikeMediaUrl(u)) continue;
+                        LOG.i("网页嗅探从页面取到地址: " + u);
+                        sniffActive = false;
+                        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+                        hideSniffWindow();
+                        stopLoadWebView(false);
+                        playUrl(u, webHeaderMap);
+                        return;
+                    }
+                } catch (Throwable th) {
+                    th.printStackTrace();
+                }
+            });
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
+
+    /** 页面里取到的地址是不是媒体文件（blob:/data: 已在脚本里过滤） */
+    private static boolean looksLikeMediaUrl(String url) {
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".flv")
+                || lower.contains(".mpd") || lower.contains(".mkv") || lower.contains(".m4v")
+                || lower.contains(".mov") || lower.contains(".webm");
+    }
+
+    /** 嗅探失败时给一句能定位问题的话：页面加载失败？一个请求都没拦到？只看到分片？ */
+    private String sniffDiagText() {
+        StringBuilder sb = new StringBuilder("嗅探诊断：");
+        if (!TextUtils.isEmpty(sniffPageError)) {
+            sb.append(sniffPageError);
+        } else if (sniffPageLoaded) {
+            sb.append("页面已加载完成");
+        } else {
+            sb.append("页面一直没加载完（网络/证书被卡住，或站点要求登录）");
+        }
+        sb.append(" · 拦到 ").append(sniffInterceptCount).append(" 个请求");
+        if (sniffAdCount > 0) sb.append("（广告 ").append(sniffAdCount).append("）");
+        if (sniffFilterCount > 0) sb.append("（被规则过滤 ").append(sniffFilterCount).append("）");
+        if (sniffSuspects.isEmpty()) {
+            sb.append(" · 其中没有媒体请求（页面可能没触发播放）");
+        } else {
+            sb.append(" · 看到媒体分片但没有清单：");
+            for (String u : sniffSuspects) sb.append("\n  ").append(u);
+        }
+        return sb.toString();
+    }
+
+    /** 记录「像媒体但不可直接播」的地址（.ts/.m4s 分片），最多留 3 条 */
+    private void noteSniffSuspect(String url) {
+        if (sniffSuspects.size() >= 3 || TextUtils.isEmpty(url)) return;
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        boolean media = lower.contains(".ts") || lower.contains(".m4s") || lower.contains(".mpd")
+                || lower.contains("mime=video") || lower.contains("type=video");
+        if (!media) return;
+        String show = url.length() > 90 ? url.substring(0, 90) + "…" : url;
+        sniffSuspects.add(show);
+    }
+
+    /** 粗判：地址以网页后缀结尾，基本不可能是媒体文件，不必先让播放器白试一遍 */
+    /**
+     * 从爬虫自己的请求记录里找出这一部片的详情页地址。
+     *
+     * <p>苹果CMS 的详情页是 {@code /voddetail/<id>.html}：优先取带当前影片 id 的那条，
+     * 没有就取记录里最后一条非空的详情页请求；记录里一条都没有时，用站点根地址 +
+     * 影片 id 拼一个试试（这是这类站的固定命名）。</p>
+     */
+    private String pickDetailSeed(String siteUrl) {
+        String vodId = mVodInfo == null ? "" : String.valueOf(mVodInfo.id);
+        String lastDetail = "";
+        String matched = "";
+        if (!TextUtils.isEmpty(lastSpiderDiagJson)) {
+            try {
+                org.json.JSONArray req = new org.json.JSONObject(lastSpiderDiagJson).optJSONArray("req");
+                for (int i = 0; req != null && i < req.length(); i++) {
+                    org.json.JSONObject one = req.optJSONObject(i);
+                    if (one == null) continue;
+                    String u = one.optString("u", "");
+                    if (TextUtils.isEmpty(u)) continue;
+                    String lower = u.toLowerCase(java.util.Locale.ROOT);
+                    if (!lower.contains("voddetail") && !lower.contains("/detail")
+                            && !lower.contains("vod/detail")) {
+                        continue;
+                    }
+                    // 0 字节的详情页读不出播放链接，别拿它当起点
+                    if (one.optInt("b", 0) <= 0) continue;
+                    lastDetail = u;
+                    if (!TextUtils.isEmpty(vodId) && u.contains(vodId)) matched = u;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!TextUtils.isEmpty(matched)) return matched;
+        if (!TextUtils.isEmpty(lastDetail)) return lastDetail;
+        if (!TextUtils.isEmpty(vodId) && !TextUtils.isEmpty(siteUrl)) {
+            try {
+                java.net.URI base = new java.net.URI(siteUrl);
+                String host = base.getHost();
+                String scheme = base.getScheme() == null ? "https" : base.getScheme();
+                if (!TextUtils.isEmpty(host)) {
+                    return scheme + "://" + host + "/voddetail/" + vodId + ".html";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return "";
+    }
+    private static boolean looksLikeWebPageUrl(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        String path = url;
+        int q = path.indexOf('?');
+        if (q > 0) path = path.substring(0, q);
+        int hash = path.indexOf('#');
+        if (hash > 0) path = path.substring(0, hash);
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        // 站点根地址也算网页：Python 爬虫解析失败时最典型的返回值就是 self.host，
+        // 它没有扩展名，以前会被当成直链丢给播放器，白等十几秒换来 IJK -10000
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String p = uri.getPath();
+            if (TextUtils.isEmpty(p) || "/".equals(p)) return true;
+        } catch (Throwable ignored) {
+        }
+        return lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".shtml")
+                || lower.endsWith(".php") || lower.endsWith(".asp") || lower.endsWith(".aspx")
+                || lower.endsWith(".jsp");
+    }
+
+    /** 只有「解析不出内容」这一类才值得探测；网络错误、403 之类已经写在错误里了 */
+    private boolean needsAddressProbe(int code) {
+        return code == 3000 || code == 3001 || code == 3002 || code == 3003
+                || code == -10000 || code == -1007 || code == -1010;
+    }
+
+    /** 爬虫最近一次 playerContent 的原始返回（脱敏后），用于说清「为什么落到网页嗅探」 */
+    private String lastSpiderRaw = "";
+    /** 爬虫诊断的原始 JSON（含它刚刚请求过的地址），爬虫解析失败时拿来当抓取起点 */
+    private String lastSpiderDiagJson = "";
+    /** Python 爬虫运行时的诊断：最近发出的请求 + 脚本打印的内容 */
+    private String lastSpiderDiag = "";
+
+    /**
+     * 把「源是什么、爬虫返回了什么」拼在失败详情最前面。
+     *
+     * <p>这一行能一次分清三种情况：<br>
+     * 1. 爬虫返回的是<b>直链</b>（m3u8/mp4）——问题在播放器/请求头，和网页无关；<br>
+     * 2. 爬虫返回的是<b>网页</b>且 {@code parse=1}——它要求客户端用解析接口把网页解析成直链，
+     *    这时开网页嗅探只是兜底，真正的解法是给一个能用的解析接口；<br>
+     * 3. 爬虫返回的是<b>网页</b>且 {@code parse=0}——爬虫自己没解析出来（脚本内部降级），
+     *    该修的是爬虫/运行时，不是嗅探。</p>
+     */
+    private String withSourceSummary(String detail) {
+        StringBuilder sb = new StringBuilder();
+        // 第一行永远是「跑的是哪个包」：排查时最常见的乌龙就是设备上还装着旧版
+        sb.append("版本：").append(appVersionLine()).append("\n");
+        sb.append("播放参数：flag=").append(TextUtils.isEmpty(lastPlayFlag) ? "空" : lastPlayFlag)
+                .append(" · id=").append(TextUtils.isEmpty(lastPlayId) ? "空（没拿到这一集的地址）" : lastPlayId)
+                .append("\n");
+        if (!TextUtils.isEmpty(lastSpiderRaw) && (detail == null || !detail.contains("爬虫返回："))) {
+            sb.append(sourceKindText()).append("\n爬虫返回：").append(lastSpiderRaw).append("\n\n");
+        }
+        if (!TextUtils.isEmpty(lastSpiderDiag)) {
+            sb.append(lastSpiderDiag).append("\n\n");
+        }
+        sb.append(detail == null ? "" : detail);
+        // 完整地址单独一行：解析失败时还没有播放地址，这时给的是爬虫交过来的页面地址
+        String addr = !TextUtils.isEmpty(mCurrentUrl) ? mCurrentUrl : webUrl;
+        if (!TextUtils.isEmpty(addr) && sb.indexOf(addr) < 0) {
+            sb.append("\n\n地址：").append(addr);
+        }
+        return sb.toString();
+    }
+
+    /** 当前安装包的 versionName + versionCode，写进弹窗便于确认设备跑的是哪个构建 */
+    private String appVersionLine() {
+        try {
+            android.content.pm.PackageInfo info = mActivity.getPackageManager()
+                    .getPackageInfo(mActivity.getPackageName(), 0);
+            long code = android.os.Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode() : info.versionCode;
+            return (info.versionName == null ? "?" : info.versionName) + "（" + code + "）";
+        } catch (Throwable th) {
+            return "未知";
+        }
+    }
+
+    /** 这个源是哪一类爬虫：.py（内置 CPython）/ .js / jar（含 csp_ 云爬虫）/ 采集站 */
+    private String sourceKindText() {
+        try {
+            SourceBean sb = ApiConfig.get().getSource(sourceKey);
+            if (sb == null) return "来源：未知站点";
+            String api = sb.getApi() == null ? "" : sb.getApi();
+            String kind;
+            if (com.github.tvbox.osc.util.py.PyLoader.isPython(api)) {
+                kind = "Python 爬虫（内置 CPython 3.11 执行）";
+            } else if (api.endsWith(".js") || api.contains(".js?")) {
+                kind = "JS 爬虫";
+            } else if (sb.getType() == 3) {
+                kind = "jar 爬虫（csp_ 云爬虫也在 jar 里跑）";
+            } else {
+                kind = "采集站（非爬虫，直接给地址）";
+            }
+            return "来源：" + kind + " · " + (sb.getName() == null ? "" : sb.getName());
+        } catch (Throwable th) {
+            return "来源：未知";
+        }
+    }
+
+    /**
+     * 把 Python 运行时的诊断压成几行：最近几次请求（方法/状态码/耗时/异常）+ 脚本打印的最近几行。
+     *
+     * <p>爬虫返回站点根地址、空地址时，真正的原因基本都在这里：可能是某个请求超时/被拦，
+     * 也可能是脚本缺模块（ImportError）抛了异常又被自己的 except 吞掉，只能从输出里看出来。</p>
+     */
+    private String formatPyDiag(String json) {
+        if (TextUtils.isEmpty(json) || json.length() < 3) return "";
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(json);
+            StringBuilder sb = new StringBuilder();
+            // 运行时初始化耗时：区分「App 自己慢」和「站点慢」，这是最容易被误判的一层
+            long initMs = com.github.tvbox.osc.util.py.NativePythonEngine.lastInitMillis;
+            if (initMs > 0) {
+                // Chaquopy 用 .imy 归档 zipimport 直读，不再解压资源，这里只报初始化总耗时
+                sb.append("Python 运行时初始化：").append(initMs).append("ms\n");
+            }
+            // 网络路径：.py 爬虫的请求正常走 Java OkHttp 桥；桥在个别机器上不通时会
+            // 自动退回 Python 原生请求，这里写明是哪一种，省得下次猜
+            org.json.JSONObject net = obj.optJSONObject("net");
+            if (net != null) {
+                if (net.optBoolean("java", false)) {
+                    sb.append("网络：Java OkHttp 桥\n");
+                } else {
+                    sb.append("网络：Python 原生请求（requests + OpenSSL");
+                    int fails = net.optInt("fails", 0);
+                    String err = net.optString("err", "");
+                    if (fails > 0) sb.append("，失败 ").append(fails).append(" 次");
+                    if (!TextUtils.isEmpty(err)) sb.append("：").append(err);
+                    sb.append("）\n");
+                }
+            }
+            // 最先写「被脚本 catch 掉的异常」：脚本返回站点根地址基本都源于它
+            org.json.JSONArray exc = obj.optJSONArray("exc");
+            if (exc != null && exc.length() > 0) {
+                int from = Math.max(0, exc.length() - 6);
+                sb.append("爬虫内部异常（被脚本 catch 掉了）：");
+                for (int i = from; i < exc.length(); i++) {
+                    sb.append("\n  ").append(exc.optString(i, ""));
+                }
+                sb.append("\n");
+            }
+            org.json.JSONArray req = obj.optJSONArray("req");
+            if (req != null && req.length() > 0) {
+                int from = Math.max(0, req.length() - 8);
+                sb.append("爬虫请求（最近 ").append(req.length() - from).append(" 条）：");
+                for (int i = from; i < req.length(); i++) {
+                    org.json.JSONObject one = req.optJSONObject(i);
+                    if (one == null) continue;
+                    String u = one.optString("u", "");
+                    if (u.length() > 110) u = u.substring(0, 110) + "…";
+                    int code = one.optInt("s", 0);
+                    sb.append("\n  ").append(one.optString("m", "GET")).append(" ")
+                            .append(code > 0 ? String.valueOf(code) : "-")
+                            .append(" ").append(one.optInt("t", 0)).append("ms");
+                    // 200 但 0 字节 = 页面是空壳，脚本再怎么写都解析不出东西
+                    int size = one.optInt("b", -1);
+                    if (size >= 0) sb.append(" ").append(size).append("B");
+                    sb.append(" ").append(u);
+                    String err = one.optString("e", "");
+                    if (!TextUtils.isEmpty(err)) sb.append(" → ").append(err);
+                }
+            }
+            org.json.JSONArray out = obj.optJSONArray("out");
+            if (out != null && out.length() > 0) {
+                int from = Math.max(0, out.length() - 6);
+                sb.append("\n爬虫输出：");
+                for (int i = from; i < out.length(); i++) {
+                    sb.append("\n  ").append(out.optString(i, ""));
+                }
+            }
+            return sb.toString();
+        } catch (Throwable th) {
+            return "";
+        }
+    }
+
+    /**
+     * 把爬虫返回的 JSON 压成一行：parse / url 类型 / 有没有 header。
+     *
+     * <p>header 只写「有」，不把 Cookie 之类贴进弹窗；url 只留 90 字，够看出是网页还是直链。</p>
+     */
+    private String briefSpiderResult(org.json.JSONObject info) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            String parse = info.optString("parse", "");
+            String jx = info.optString("jx", "");
+            String url = info.optString("url", "");
+            String playUrl = info.optString("playUrl", "");
+            sb.append("parse=").append(parse.isEmpty() ? "未给(按地址判断)" : parse);
+            if (!jx.isEmpty()) sb.append(" jx=").append(jx);
+            sb.append(" · url=");
+            if (url.isEmpty()) {
+                sb.append("空");
+            } else {
+                sb.append(looksLikeWebPageUrl(url) ? "网页 " : (looksLikeMediaUrl(url) ? "直链 " : ""))
+                  .append(url.length() > 90 ? url.substring(0, 90) + "…" : url);
+            }
+            if (!playUrl.isEmpty()) sb.append(" · playUrl=").append(playUrl);
+            sb.append(" · header=").append(info.has("header") ? "有" : "无");
+            return sb.toString();
+        } catch (Throwable th) {
+            return "";
+        }
     }
 
     /**
@@ -718,10 +1298,15 @@ public class PlayFragment extends BaseLazyFragment {
         if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
         if (playErrorDialogShowing) return;
         playErrorDialogShowing = true;
+        // 先把「爬虫这一层到底交给我们什么」写进弹窗：开网页嗅探是因为爬虫给的就是网页，
+        // 不是因为嗅探抢了爬虫的活。不写这一行，用户只能看到「打不开」。
+        final String message = withSourceSummary(detail);
+        // 只给「重试 / 换内核 / 外部播放 / 复制」。不再提供「用网页嗅探试试」：
+        // 打开的多是广告页，还得手动点里面的播放按钮，点了也未必对。
         final String[] items = new String[]{"重试当前集", "换个内置播放器", "用外部播放器打开", "复制到剪切板"};
         AlertDialog dialog = new AlertDialog.Builder(requireContext())
                 .setTitle("播放失败")
-                .setMessage(detail + "\n\n（长按上面的文字可直接选中复制）")
+                .setMessage(message + "\n\n（长按上面的文字可直接选中复制）")
                 .setItems(items, (dialog1, which) -> {
                     dialog1.dismiss();
                     switch (which) {
@@ -737,12 +1322,15 @@ public class PlayFragment extends BaseLazyFragment {
                             openExternalPlayerManually();
                             break;
                         case 3:
-                            copyPlayError(detail);
+                            copyPlayError(message);
                             break;
                     }
                 })
                 .setNegativeButton("关闭", null)
-                .setOnDismissListener(d -> playErrorDialogShowing = false)
+                .setOnDismissListener(d -> {
+                    playErrorDialogShowing = false;
+                    playErrorCanSniff = false;
+                })
                 .create();
         dialog.show();
         // 系统 AlertDialog 的 message 默认不可选中，用户没法复制错误码；这里打开选中
@@ -750,7 +1338,7 @@ public class PlayFragment extends BaseLazyFragment {
         if (msgView != null) {
             msgView.setTextIsSelectable(true);
             msgView.setOnLongClickListener(v -> {
-                copyPlayError(detail);
+                copyPlayError(message);
                 return true;
             });
         }
@@ -767,6 +1355,12 @@ public class PlayFragment extends BaseLazyFragment {
         }
         if (mCurrentUrl.startsWith("proxy://")) {
             ToastUtils.showShort("当前是 App 内部代理地址，外部播放器打不开，请先用内置播放器");
+            return;
+        }
+        // 设置里指定了默认外部播放器（按包名记）：直接用，不再弹选择框
+        String preferPkg = Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "");
+        if (!TextUtils.isEmpty(preferPkg)) {
+            launchExternalPlayerByPackage(preferPkg);
             return;
         }
         final ArrayList<Integer> externals = new ArrayList<>();
@@ -813,6 +1407,41 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
+    /**
+     * 用设置里指定的外部播放器（按包名）播放当前地址。
+     * 内置适配过的（MX / Reex / Kodi / VLC）走原来的适配器，能带 Referer、能续播；
+     * 其它应用（迅雷、nPlayer、系统播放器等）走通用 ACTION_VIEW。
+     */
+    private void launchExternalPlayerByPackage(String packageName) {
+        try {
+            if (mVodInfo == null || mActivity == null) return;
+            VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
+            String playTitle = mVodInfo.name + " " + vs.name;
+            long progress = getSavedProgress(progressKey);
+            String label = ExternalPlayerHelper.displayName(packageName, Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, ""));
+            String status = ExternalPlayerHelper.open(mActivity, packageName, mCurrentUrl, playTitle,
+                    playSubtitle, mCurrentHeaders, progress);
+            ToastUtils.showShort(externalStatusMessage(status, label));
+        } catch (Throwable th) {
+            th.printStackTrace();
+            ToastUtils.showShort("调用外部播放器失败：" + th.getMessage());
+        }
+    }
+
+    /** 外部播放结果 → 给用户看的一句话（设置页/详情页/失败弹窗共用）。 */
+    private String externalStatusMessage(String status, String label) {
+        switch (status) {
+            case ExternalPlayerHelper.STATUS_OK:
+                return "已用 " + label + " 打开";
+            case ExternalPlayerHelper.STATUS_NO_PLAYER:
+                return "「" + label + "」打不开这个地址，请到设置 → 外部播放器里重选一个";
+            case ExternalPlayerHelper.STATUS_NO_APP:
+                return "设备上没有能播放视频的应用，请先安装 VLC / MX Player 等播放器";
+            default:
+                return "打开外部播放器失败，请重试";
+        }
+    }
+
     private void copyPlayError(String detail) {
         try {
             ClipboardManager cm = (ClipboardManager) requireContext().getSystemService(Context.CLIPBOARD_SERVICE);
@@ -854,32 +1483,38 @@ public class PlayFragment extends BaseLazyFragment {
         }
     }
 
-    private String removeMinorityUrl(String tsUrlPre, String m3u8content) {
+    /**
+     * m3u8 去广告 + 相对地址绝对化。
+     *
+     * <p>返回 null 表示「原样播放」：播放器拿到的是原始 m3u8 地址，相对路径由它按原
+     * base 解析，最稳。</p>
+     *
+     * <p>只有确认存在少量广告分片（少数派 ≤3 段）时才改写并托管到本地 /m3u8。一旦
+     * 托管，base 就变成 http://127.0.0.1:port/m3u8，<b>所有</b>相对地址都必须绝对化，
+     * 包括 #EXT-X-KEY 的 URI —— 以前只处理第一条 KEY（这个站第一条恰好是
+     * METHOD=NONE，没有 URI），真正的 AES-128 key 保持相对路径，被解析成
+     * http://127.0.0.1:port/key_xxx，本地服务器回一个错误页，Exo 就报
+     * 「Unsupported key size: 15271 bytes」。</p>
+     */
+    private String removeMinorityUrl(String baseUrl, String m3u8content) {
         if (!m3u8content.startsWith("#EXTM3U")) return null;
-        String linesplit = "\n";
-        if (m3u8content.contains("\r\n"))
-            linesplit = "\r\n";
-        String[] lines = m3u8content.split(linesplit);
+        String linesplit = m3u8content.contains("\r\n") ? "\r\n" : "\n";
+        String[] lines = m3u8content.split(linesplit, -1);
 
         HashMap<String, Integer> preUrlMap = new HashMap<>();
+        int totalSegments = 0;
         for (String line : lines) {
-            if (line.length() == 0 || line.charAt(0) == '#') {
-                continue;
-            }
+            if (line.length() == 0 || line.charAt(0) == '#') continue;
             int ilast = line.lastIndexOf('.');
-            if (ilast <= 4) {
-                continue;
-            }
+            if (ilast <= 4) continue;
+            totalSegments++;
             String preUrl = line.substring(0, ilast - 4);
             Integer cnt = preUrlMap.get(preUrl);
-            if (cnt != null) {
-                preUrlMap.put(preUrl, cnt + 1);
-            } else {
-                preUrlMap.put(preUrl, 1);
-            }
+            preUrlMap.put(preUrl, cnt == null ? 1 : cnt + 1);
         }
-        if (preUrlMap.size() <= 1) return null;
-        if (preUrlMap.size() > 5) return null;//too many different url, can not identify ads url
+        if (preUrlMap.size() <= 1 || preUrlMap.size() > 5) return null;
+        if (totalSegments < 4) return null;
+
         int maxTimes = 0;
         String maxTimesPreUrl = "";
         for (Map.Entry<String, Integer> entry : preUrlMap.entrySet()) {
@@ -889,41 +1524,66 @@ public class PlayFragment extends BaseLazyFragment {
             }
         }
         if (maxTimes == 0) return null;
+        int minority = totalSegments - maxTimes;
+        // 少数派超过 3 段，多半是正片的另一条线路或拼接段（#EXT-X-DISCONTINUITY 前后），
+        // 当广告删掉会直接丢内容。这种情况不托管，原样播。
+        if (minority <= 0 || minority > 3 || maxTimes < 3) return null;
 
-        boolean dealedExtXKey = false;
         for (int i = 0; i < lines.length; ++i) {
-            if (!dealedExtXKey && lines[i].startsWith("#EXT-X-KEY")) {
-                String keyUrl = StringUtils.substringBetween(lines[i], "URI=\"", "\"");
-                if (keyUrl != null && !keyUrl.startsWith("http://") && !keyUrl.startsWith("https://")) {
-                    String newKeyUrl;
-                    if (keyUrl.charAt(0) == '/') {
-                        int ifirst = tsUrlPre.indexOf('/', 9);//skip https://, http://
-                        newKeyUrl = tsUrlPre.substring(0, ifirst) + keyUrl;
-                    } else
-                        newKeyUrl = tsUrlPre + keyUrl;
-                    lines[i] = lines[i].replace("URI=\"" + keyUrl + "\"", "URI=\"" + newKeyUrl + "\"");
-                }
-                dealedExtXKey = true;
-            }
-            if (lines[i].length() == 0 || lines[i].charAt(0) == '#') {
+            if (lines[i].length() == 0) continue;
+            if (lines[i].charAt(0) == '#') {
+                // KEY / MAP / MEDIA / I-FRAME-STREAM-INF 的 URI 都要绝对化
+                lines[i] = absolutizeUriAttributes(lines[i], baseUrl);
                 continue;
             }
-            if (lines[i].startsWith(maxTimesPreUrl)) {
-                if (!lines[i].startsWith("http://") && !lines[i].startsWith("https://")) {
-                    if (lines[i].charAt(0) == '/') {
-                        int ifirst = tsUrlPre.indexOf('/', 9);//skip https://, http://
-                        lines[i] = tsUrlPre.substring(0, ifirst) + lines[i];
-                    } else
-                        lines[i] = tsUrlPre + lines[i];
-                }
-            } else {
+            if (!lines[i].startsWith(maxTimesPreUrl)) {
                 if (i > 0 && lines[i - 1].length() > 0 && lines[i - 1].charAt(0) == '#') {
                     lines[i - 1] = "";
                 }
                 lines[i] = "";
+            } else {
+                lines[i] = absolutize(baseUrl, lines[i]);
             }
         }
         return StringUtils.join(lines, linesplit);
+    }
+
+    private static final java.util.regex.Pattern URI_ATTR =
+            java.util.regex.Pattern.compile("URI=\"([^\"]+)\"",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** 把一行标签里所有 URI="..." 的相对地址转成绝对地址 */
+    private static String absolutizeUriAttributes(String line, String baseUrl) {
+        if (line.indexOf("URI=") < 0) return line;
+        try {
+            java.util.regex.Matcher m = URI_ATTR.matcher(line);
+            StringBuffer sb = new StringBuffer();
+            boolean found = false;
+            while (m.find()) {
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(
+                        "URI=\"" + absolutize(baseUrl, m.group(1)) + "\""));
+                found = true;
+            }
+            if (!found) return line;
+            m.appendTail(sb);
+            return sb.toString();
+        } catch (Throwable th) {
+            return line;
+        }
+    }
+
+    /** 相对地址 → 绝对地址；已是绝对地址（http/https/data）原样返回 */
+    private static String absolutize(String baseUrl, String ref) {
+        if (ref == null || ref.isEmpty()) return ref;
+        String lower = ref.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("data:")) {
+            return ref;
+        }
+        try {
+            return new java.net.URL(new java.net.URL(baseUrl), ref).toString();
+        } catch (Throwable th) {
+            return ref;
+        }
     }
 
     private static final java.util.regex.Pattern LOCAL_PROXY_PORT =
@@ -968,6 +1628,8 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void playUrl(String url, HashMap<String, String> headers) {
+        // 已经有地址可播了：把「8 秒后开网页兜底」取消掉，否则刚播起来又会被聚合页顶掉
+        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
         mCurrentUrl = url;
         mCurrentHeaders = headers;
         // 换地址就是新的播放尝试，清掉上一次的错误快照
@@ -1266,7 +1928,17 @@ public class PlayFragment extends BaseLazyFragment {
             if (info != null) {
                 try {
                     progressKey = info.optString("proKey", null);
-                    boolean parse = info.optString("parse", "1").equals("1");
+                    lastSpiderRaw = briefSpiderResult(info);
+                    lastSpiderDiag = formatPyDiag(info.optString("_diag", ""));
+                    lastSpiderDiagJson = info.optString("_diag", "");
+                    // parse 缺省值的差异：老 TVBox 缺省按 1（一律走解析），Fongmi 缺省按 0（直接播爬虫给的地址）。
+                    // 按 1 会让「爬虫已经给出可播地址」的源白走一遍解析、最后开网页；
+                    // 按 0 又会让「爬虫给的是网页」的源白试一遍播放器。折中：缺省时看地址，
+                    // 一眼是网页（.html/.php…）才走解析，其余照 Fongmi 直接播
+                    String parseField = info.optString("parse", "");
+                    boolean parse = parseField.isEmpty()
+                            ? looksLikeWebPageUrl(info.optString("url", ""))
+                            : "1".equals(parseField);
                     boolean jx = info.optString("jx", "0").equals("1");
                     playSubtitle = info.optString("subt", /*"https://dash.akamaized.net/akamai/test/caption_test/ElephantsDream/ElephantsDream_en.vtt"*/"");
                     subtitleCacheKey = info.optString("subtKey", null);
@@ -1307,7 +1979,41 @@ public class PlayFragment extends BaseLazyFragment {
                         initParse(flag, userJxList, playUrl, url);
                     } else {
                         mController.showParse(false);
-                        playUrl(playUrl + url, headers);
+                        final String target = playUrl + url;
+                        // 爬虫给的是网页（.html / 站点根地址）：不开 WebView、不点页面上的按钮，
+                        // 但先让 App 自己把源码读一遍。爬虫的 detailContent 解析失败时会把每一集
+                        // 的地址写成站点根地址，而真正的地址就在 /vodplay/xxx-1-1.html 里，
+                        // 一个 GET 就能拿到，用不着给用户看广告页。
+                        if (looksLikeWebPageUrl(target) && !looksLikeMediaUrl(target)) {
+                            mCurrentUrl = target;
+                            mCurrentHeaders = headers;
+                            final String detailSeed = pickDetailSeed(target);
+                            final HashMap<String, String> sniffHeaders = headers;
+                            if (!TextUtils.isEmpty(detailSeed)) {
+                                setTip("爬虫没给出直链，正在从详情页里找播放地址…", true, false);
+                                PageSniffer.sniffDetail(detailSeed, webUserAgent, sniffHeaders,
+                                        mVodInfo == null ? 0 : mVodInfo.playIndex,
+                                        new PageSniffer.Callback() {
+                                            @Override
+                                            public void onFound(String mediaUrl, HashMap<String, String> mediaHeaders) {
+                                                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                                                LOG.i("详情页兜底拿到直链: " + mediaUrl);
+                                                playUrl(mediaUrl, mediaHeaders);
+                                            }
+
+                                            @Override
+                                            public void onNone(String reason) {
+                                                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                                                showPlaybackErrorDialog("爬虫没有给出可播地址，它返回的是一张网页：\n"
+                                                        + target + "\n\n页面源码兜底：" + reason);
+                                            }
+                                        });
+                                return;
+                            }
+                            showPlaybackErrorDialog("爬虫没有给出可播地址，它返回的是一张网页：\n" + target);
+                            return;
+                        }
+                        playUrl(target, headers);
                     }
                 } catch (Throwable th) {
                     LogUtils.e(th.toString());
@@ -1373,6 +2079,22 @@ public class PlayFragment extends BaseLazyFragment {
 
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event != null) {
+            // 嗅探页面盖在上面时，返回键先收起它，别直接退出播放页
+            if (sniffWindowShown && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    sniffActive = false;
+                    mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                    mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+                    mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                    hideSniffWindow();
+                    stopLoadWebView(false);
+                    setTip("播放失败，点此查看详情", false, true);
+                    String detail = sniffPendingDetail.isEmpty()
+                            ? "这个地址返回的是网页，没抓到可播的直链" : sniffPendingDetail;
+                    showPlaybackErrorDialog(detail + "\n" + sniffDiagText());
+                }
+                return true;
+            }
             if (mController.onKeyEvent(event)) {
                 return true;
             }
@@ -1465,6 +2187,65 @@ public class PlayFragment extends BaseLazyFragment {
 
     private int autoRetryCount = 0;
     /**
+     * 已经为哪个地址做过「Exo → IJK」的自动兜底。
+     *
+     * <p>只兜底一次，避免「Exo 失败 → IJK 失败 → 用户切回 Exo → 又自动切 IJK」来回跳；
+     * 换一集（地址变了）会重新允许兜底。</p>
+     */
+    private String ijkFallbackUrl = null;
+    /** 正在探测地址返回内容，避免连续错误回调叠出多个探测线程 */
+    private boolean addressProbing = false;
+    /** 这次失败是不是「地址返回的是网页」：是的话弹窗多给一个「用网页嗅探试试」 */
+    private boolean playErrorCanSniff = false;
+    /** 网页嗅探超时消息（100 已被原来的嗅探错误占用） */
+    private static final int MSG_SNIFF_TIMEOUT = 101;
+    /** 从页面里读 video 当前地址（很多播放器把真实源挂在 video 上） */
+    private static final int MSG_SNIFF_COLLECT = 103;
+    /** 20 秒没抓到只是提示用户手动点；再给这么久还没抓到才真的放弃 */
+    private static final int MSG_SNIFF_GIVEUP = 104;
+    private static final long SNIFF_GIVEUP_MS = 90_000L;
+    /** 网页嗅探最多等这么久：页面 + JS 加载完还抓不到媒体请求就放弃 */
+    private static final long SNIFF_TIMEOUT_MS = 20_000L;
+    /** 超级解析里「打开 web 解析器聚合页」的延迟：先让 json 解析器跑，出结果就完全不用开网页 */
+    private static final int MSG_SUPERPARSE_WEB = 106;
+    private static final long SUPERPARSE_WEB_DELAY_MS = 8_000L;
+    /** 已经为哪个地址做过网页嗅探：同一地址只嗅一次，避免失败后反复加载页面 */
+    private String sniffedUrl = null;
+    /** 嗅探前的失败详情，嗅探也没成功时拼进弹窗 */
+    private String sniffPendingDetail = "";
+    /** 嗅探是否在进行：拦截统计、诊断、自动取源都只在这个期间做 */
+    private boolean sniffActive = false;
+    private boolean sniffPageLoaded = false;
+    /** 嗅探页面是否已展开成可见窗口（用户可以自己点播放按钮） */
+    private boolean sniffWindowShown = false;
+    /** 展开时贴在顶部的提示条，告诉用户「可以点播放」 */
+    private TextView sniffHintView;
+    /** 页面级错误（域名解析失败/证书/HTTP 4xx-5xx），比「没抓到媒体」更能说明问题 */
+    private String sniffPageError = "";
+    private int sniffInterceptCount = 0;
+    private int sniffAdCount = 0;
+    private int sniffFilterCount = 0;
+    /** 像媒体但没被判定成可播的地址（.ts 分片、.m4s 等），嗅探失败时列出来 */
+    private final ArrayList<String> sniffSuspects = new ArrayList<>();
+
+    /** 从页面里读 video 的当前地址：hls.js/jwplayer 这类播放器会把真实源挂在 video 或全局对象上 */
+    private static final String SNIFF_COLLECT_JS =
+            "(function(){var out=[];function push(u){if(u&&typeof u==='string'&&u.indexOf('blob:')!==0"
+            + "&&u.indexOf('data:')!==0&&out.indexOf(u)<0)out.push(u);}"
+            + "function scan(doc,depth){if(!doc||depth>3)return;"
+            + "try{var vs=doc.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];"
+            + "push(v.currentSrc);push(v.src);var ss=v.querySelectorAll('source');"
+            + "for(var j=0;j<ss.length;j++)push(ss[j].src);}}catch(e){}"
+            + "try{var fs=doc.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){"
+            + "try{var d=fs[i].contentDocument;if(d)scan(d,depth+1);}catch(e){}}}catch(e){}}"
+            + "try{scan(document,0);"
+            + "if(window.jwplayer){try{var p=window.jwplayer();var it=p&&p.getPlaylistItem&&p.getPlaylistItem();"
+            + "if(it)push(it.file);}catch(e){}}"
+            + "if(window.videojs&&window.videojs.getPlayers){try{var pls=window.videojs.getPlayers();"
+            + "for(var k in pls){var c=pls[k].currentSrc&&pls[k].currentSrc();if(c)push(c);}}catch(e){}}"
+            + "}catch(e){}return out;})()";
+
+    /**
      * 上一轮解析（spider 的 playerContent）有没有拿到播放地址。
      *
      * <p>网盘源需要扫码/登录时，spider 会自己弹一个「请选择任意网盘扫码后即可播放」的窗口，
@@ -1496,6 +2277,53 @@ public class PlayFragment extends BaseLazyFragment {
             autoRetryCount = 0;
             return false;
         }
+    }
+
+    /**
+     * Exo 解析不了这个文件（容器类错误）时，临时改用 IJK 播放这一条。
+     *
+     * <p>为什么是 IJK：它跑的是 FFmpeg 解封装/解码，AVI、RMVB、WMV、MPEG-PS/MPG、FLV 这些
+     * Exo2 没有解析器的容器它都认，扩展名缺失或伪装成别的后缀的地址也能靠内容探测识别出来。
+     * IJK 本身也在内置播放器列表里，用户随时能用播放器按钮切回去。</p>
+     *
+     * <p>只改本次播放页的配置（{@code mVodPlayerCfg}），不写 Hawk、不写 {@code mVodInfo.playerCfg}，
+     * 所以不会把「你以后都用 IJK」这种偏好固化下来；退出播放页即恢复原设置。</p>
+     */
+    private boolean autoFallbackToIjk() {
+        int code = PlayerError.getCode();
+        // 3000 容器损坏 / 3001 清单损坏 / 3002 容器格式不支持 / 3003 清单格式不支持
+        if (code != 3000 && code != 3001 && code != 3002 && code != 3003) return false;
+        if (TextUtils.isEmpty(mCurrentUrl) || mCurrentUrl.equals(ijkFallbackUrl)) return false;
+        int playerType;
+        try {
+            playerType = mVodPlayerCfg.getInt("pl");
+        } catch (Throwable th) {
+            return false;
+        }
+        // 只有 Exo（2）会报容器不支持；IJK/系统播放器报错说明它们的解封装也失败了
+        if (playerType != 2) return false;
+        // 本地代理地址（proxy:// 已被换成 127.0.0.1/proxy?...）返回的是解析页而不是视频，
+        // 换内核一样放不出来，别在这里瞎兜底
+        if (isLocalProxyUrl(mCurrentUrl)) return false;
+        ijkFallbackUrl = mCurrentUrl;
+        autoRetryCount = 0;
+        final String url = mCurrentUrl;
+        final HashMap<String, String> headers = mCurrentHeaders;
+        LOG.i("exo 容器不支持，改用 IJK 重放: " + url);
+        // IJK 的错误回调不在主线程，改配置/动播放器都得回主线程做
+        if (!isAdded()) return false;
+        requireActivity().runOnUiThread(() -> {
+            try {
+                mVodPlayerCfg.put("pl", 1);
+                mController.setPlayerConfig(mVodPlayerCfg);
+            } catch (Throwable th) {
+                th.printStackTrace();
+            }
+            ToastUtils.showShort("Exo 认不出这个视频的封装格式，已改用 IJK 播放器");
+            // 直接用当前地址重放，不再走一遍 playerContent（网盘源会因此再弹一次扫码窗）
+            playUrl(url, headers);
+        });
+        return true;
     }
 
     void autoRetryFromLoadFoundVideoUrls() {
@@ -1533,6 +2361,9 @@ public class PlayFragment extends BaseLazyFragment {
 
         stopParse();
         initParseLoadFound();
+        // 换一集/重播：地址变了，允许对新地址重新嗅探一次
+        sniffedUrl = null;
+        sniffPendingDetail = "";
         if (mVideoView != null) mVideoView.release();
         String subtitleCacheKey = mVodInfo.sourceKey + "-" + mVodInfo.id + "-" + mVodInfo.playFlag + "-" + mVodInfo.playIndex + "-" + vs.name + "-subt";
         String progressKey = mVodInfo.sourceKey + mVodInfo.id + mVodInfo.playFlag + mVodInfo.playIndex + vs.name;
@@ -1573,10 +2404,16 @@ public class PlayFragment extends BaseLazyFragment {
             mController.showParse(false);
             return;
         }
+        lastPlayFlag = mVodInfo.playFlag;
+        lastPlayId = vs.url;
         sourceViewModel.getPlay(sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
     }
 
     private String playSubtitle;
+    /** 本次播放交给爬虫的参数：flag（线路名）+ id（那一集的地址/标识）。
+     *  爬虫返回站点根地址、又没有任何异常时，八成就出在这里 —— id 是空的，脚本拼出来的就是 self.host。 */
+    private String lastPlayFlag;
+    private String lastPlayId;
     private String subtitleCacheKey;
     private String progressKey;
     private String parseFlag;
@@ -1595,7 +2432,12 @@ public class PlayFragment extends BaseLazyFragment {
         ParseBean parseBean = null;
         mController.showParse(useParse);
         if (useParse) {
-            parseBean = ApiConfig.get().getDefaultParse();
+            // 先直接抓播放页源码找直链：不开网页、不用第三方解析接口。
+            // 很多站的播放页 HTML 里就写着 m3u8（var url= / <source src= / jwplayer 的 file），
+            // 一个 GET 就能拿到；拿不到再走解析器，最后才轮到 WebView 嗅探。
+            if (pageSourceSniff(this::startDefaultParse)) return;
+            startDefaultParse();
+            return;
         } else {
             if (playUrl.startsWith("json:")) {
                 parseBean = new ParseBean();
@@ -1618,6 +2460,69 @@ public class PlayFragment extends BaseLazyFragment {
         }
         doParse(parseBean);
     }
+
+    /** 已经试过「页面源码取流」的地址：同一地址只试一次，避免重试时来回打转 */
+    private String pageSniffUrl;
+
+    /**
+     * 按订阅配置的默认解析器取流。
+     *
+     * <p>一个解析器都没有时，<b>不能</b>把播放页地址当「解析接口地址」塞进去：
+     * {@code doParse} 的 type 0 分支会做 {@code pb.getUrl() + webUrl} 拼接，
+     * 塞进去就变成「页面地址 + 页面地址」，加载出来的是站点的错误页/广告页，
+     * 用户看到的就是「打开了网页但不是播放页」。type 0 的 url 本来就该留空。</p>
+     */
+    private void startDefaultParse() {
+        ParseBean parseBean = ApiConfig.get().getDefaultParse();
+        if (parseBean == null) {
+            parseBean = new ParseBean();
+            parseBean.setType(0);
+            parseBean.setUrl("");
+            LOG.i("订阅里没有解析接口，改用网页嗅探: " + webUrl);
+        }
+        doParse(parseBean);
+    }
+
+    /**
+     * 直接从播放页源码里找直链（{@link PageSniffer}）。
+     *
+     * <p>这一步排在所有解析器之前，因为它最便宜也最不打扰：一个 GET，不开网页、
+     * 不弹广告、不依赖第三方解析接口是否还活着。命中就直接播，连播放页都不用让用户看。</p>
+     *
+     * @param onMiss 页面源码里没找到直链时怎么办（走解析器 / 开网页嗅探）
+     * @return true 表示已接管（异步：稍后 playUrl 或 onMiss）；false 表示不适用
+     */
+    private boolean pageSourceSniff(final Runnable onMiss) {
+        if (TextUtils.isEmpty(webUrl)) return false;
+        if (!webUrl.toLowerCase(java.util.Locale.ROOT).startsWith("http")) return false;
+        // 只对「一眼是网页」的地址做：直链/代理地址没有源码可扫
+        if (!looksLikeWebPageUrl(webUrl)) return false;
+        if (webUrl.equals(pageSniffUrl)) return false;
+        pageSniffUrl = webUrl;
+        stopParse();
+        setTip("正在从页面源码里找播放地址", true, false);
+        PageSniffer.sniff(webUrl, webUserAgent, webHeaderMap, new PageSniffer.Callback() {
+            @Override
+            public void onFound(final String mediaUrl, final HashMap<String, String> headers) {
+                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                requireActivity().runOnUiThread(() -> {
+                    LOG.i("页面源码命中直链: " + mediaUrl);
+                    playUrl(mediaUrl, headers);
+                });
+            }
+
+            @Override
+            public void onNone(final String reason) {
+                if (!isAdded() || mActivity == null || mActivity.isFinishing()) return;
+                requireActivity().runOnUiThread(() -> {
+                    LOG.i("页面源码没找到直链(" + reason + "): " + webUrl);
+                    if (onMiss != null) onMiss.run();
+                });
+            }
+        });
+        return true;
+    }
+
 
     JSONObject jsonParse(String input, String json) throws JSONException {
         JSONObject jsonPlayData = new JSONObject(json);
@@ -1651,8 +2556,14 @@ public class PlayFragment extends BaseLazyFragment {
 
     void stopParse() {
         mHandler.removeMessages(100);
+        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
+        sniffActive = false;
         stopLoadWebView(false);
         OkGo.getInstance().cancelTag("json_jx");
+        PageSniffer.cancel();
         try {
             SuperParse.stopJsonJx();
         } catch (Throwable th) {
@@ -1705,32 +2616,29 @@ public class PlayFragment extends BaseLazyFragment {
                         if (res != null && res.has("url") && !res.optString("url").isEmpty()) {
                             rsJsonJX(res, false);
                         } else {
-                            setTip("解析错误", false, true);
+                            setTip("解析错误，点此查看详情", false, true);
+                            showPlaybackErrorDialog("所有解析接口都没有解析出可播地址。\n"
+                                    + "常见原因：解析接口失效、站点换了取流方式，或者这个站的播放页需要特定解析器。");
                         }
                         return;
                     }
                     if (rs.has("parse") && rs.optInt("parse", 0) == 1) {
                         if (rs.has("ua")) webUserAgent = rs.optString("ua").trim();
-                        // json 解析与 WebView 嗅探并行，谁先出结果用谁
+                        // 先只跑 json 解析器：它出结果就完全不用开网页（也不会让用户看到广告）。
+                        // 8 秒还没结果才打开 web 解析器聚合页兜底，json 仍在跑，谁先出用谁
                         try {
                             new Thread(() -> {
                                 JSONObject res = SuperParse.doJsonJx(webUrl);
                                 rsJsonJX(res, true);
-                            }).start();
+                            }, "super-parse-json").start();
                         } catch (Throwable ignored) {
                         }
-                        if (!isAdded()) return;
-                        requireActivity().runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
-                                stopLoadWebView(false);
-                                setTip("正在嗅探播放地址", true, false);
-                                mHandler.removeMessages(100);
-                                mHandler.sendEmptyMessageDelayed(100, 20 * 1000);
-                                loadWebView(mixParseUrl);
-                            }
-                        });
+                        final String mixParseUrl = DefaultConfig.checkReplaceProxy(rs.optString("url", ""));
+                        setTip("正在用解析接口解析", true, false);
+                        mHandler.removeMessages(MSG_SUPERPARSE_WEB);
+                        mHandler.sendMessageDelayed(
+                                mHandler.obtainMessage(MSG_SUPERPARSE_WEB, mixParseUrl),
+                                SUPERPARSE_WEB_DELAY_MS);
                     } else {
                         rsJsonJX(rs, false);
                     }
@@ -2033,6 +2941,20 @@ public class PlayFragment extends BaseLazyFragment {
                 if (webUserAgent != null) {
                     mSysWebView.getSettings().setUserAgentString(webUserAgent);
                 }
+                if (sniffActive) {
+                    // 嗅探页面时不能屏蔽图片：有些播放器要等图片/资源加载完才初始化播放，
+                    // 图片被挡掉就永远不触发视频请求（这是「页面加载完成却一个媒体请求都没有」的常见原因）
+                    mSysWebView.getSettings().setBlockNetworkImage(false);
+                    mSysWebView.getSettings().setLoadsImagesAutomatically(true);
+                    mSysWebView.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        mSysWebView.getSettings().setMixedContentMode(
+                                android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                    }
+                    // 视频托管站的播放器常嵌在 iframe 里，需要第三方 Cookie
+                    CookieManager.getInstance().setAcceptCookie(true);
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(mSysWebView, true);
+                }
                 //mSysWebView.clearCache(true);
                 if (webHeaderMap != null) {
                     mSysWebView.loadUrl(url, webHeaderMap);
@@ -2093,8 +3015,53 @@ public class PlayFragment extends BaseLazyFragment {
         ToastUtils.showShort(ok ? "已调用 " + PlayerHelper.getPlayerName(playerType) : "调用失败, 请确认已安装 " + PlayerHelper.getPlayerName(playerType));
     }
 
+    /**
+     * 用设置里指定的外部播放器（包名）播放当前集数（详情页「外部播放」按钮调用）。
+     * 指定为空时退回到 {@link #playExternal(int)} 的系统选择器。
+     */
+    public void playExternalByPackage(String packageName) {
+        if (TextUtils.isEmpty(packageName)) {
+            playExternal(0);
+            return;
+        }
+        if (mVodInfo == null || mVodInfo.seriesMap.get(mVodInfo.playFlag) == null
+                || mVodInfo.seriesMap.get(mVodInfo.playFlag).size() <= mVodInfo.playIndex) {
+            ToastUtils.showShort("暂无可播放的集数");
+            return;
+        }
+        // 优先使用已解析好的最终地址(预览正在播放时即为当前集的可播放地址)
+        String url = getFinalUrl();
+        if (TextUtils.isEmpty(url)) {
+            // 预览未加载时, 退而使用当前集原始地址(直链源可直接播, 解析源需先播放预览)
+            try {
+                url = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex).url;
+            } catch (Throwable th) {
+            }
+        }
+        if (TextUtils.isEmpty(url)) {
+            ToastUtils.showShort("请先播放预览后再用外部播放器");
+            return;
+        }
+        VodInfo.VodSeries vs = mVodInfo.seriesMap.get(mVodInfo.playFlag).get(mVodInfo.playIndex);
+        String playTitle = mVodInfo.name + " " + vs.name;
+        long progress = getSavedProgress(progressKey);
+        String label = ExternalPlayerHelper.displayName(packageName, Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, ""));
+        String status = ExternalPlayerHelper.open(requireActivity(), packageName, url, playTitle,
+                playSubtitle, webHeaderMap, progress);
+        ToastUtils.showShort(externalStatusMessage(status, label));
+    }
+
     boolean checkVideoFormat(String url) {
         try {
+            // 订阅规则里写了 regex/exclude 的，先按规则认（比看扩展名准，也能认出没有扩展名的流地址）。
+            // 顺序与 Fongmi 的 Sniffer.isVideoFormat 一致：exclude 命中即否，regex 命中即是，都没命中再走默认判断
+            SniffRule rule = sniffRule != null ? sniffRule : sniffRuleFor(webUrl);
+            if (rule != null) {
+                for (String one : rule.getExclude()) {
+                    if (!TextUtils.isEmpty(one) && url.contains(one)) return false;
+                }
+                if (rule.matchesMediaUrl(url)) return true;
+            }
             if (url.contains("url=http") || url.contains(".html")) {
                 return false;
             }
@@ -2175,6 +3142,13 @@ public class PlayFragment extends BaseLazyFragment {
         settings.setDatabaseEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setJavaScriptEnabled(true);
+        // 播放页的播放器经常 window.open / 嵌 iframe，放开这些限制成功率高得多
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        }
+        CookieManager.getInstance().setAcceptCookie(true);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
             settings.setMediaPlaybackRequiresUserGesture(false);
@@ -2252,23 +3226,45 @@ public class PlayFragment extends BaseLazyFragment {
         }
 
         @Override
+        public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+            super.onReceivedError(view, errorCode, description, failingUrl);
+            if (!sniffActive) return;
+            sniffPageError = "页面加载失败：" + description;
+            LOG.i("嗅探页面加载失败: " + description + " " + failingUrl);
+        }
+
+        @Override
+        @TargetApi(Build.VERSION_CODES.M)
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            super.onReceivedError(view, request, error);
+            if (!sniffActive || request == null || !request.isForMainFrame()) return;
+            sniffPageError = "页面加载失败：" + (error == null ? "" : error.getDescription());
+        }
+
+        @Override
+        @TargetApi(Build.VERSION_CODES.M)
+        public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                        WebResourceResponse errorResponse) {
+            super.onReceivedHttpError(view, request, errorResponse);
+            if (!sniffActive || request == null || !request.isForMainFrame()) return;
+            sniffPageError = "页面返回 HTTP " + (errorResponse == null ? "" : errorResponse.getStatusCode());
+        }
+
+        @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
-            String click = sourceBean.getClickSelector();
-            LOG.i("onPageFinished url:" + url);
-
-            if (!click.isEmpty()) {
-                String selector;
-                if (click.contains(";")) {
-                    if (!url.contains(click.split(";")[0])) return;
-                    selector = click.split(";")[1];
-                } else {
-                    selector = click.trim();
-                }
-                String js = "$(\"" + selector + "\").click();";
-                LOG.i("javascript:" + js);
-                mSysWebView.loadUrl("javascript:" + js);
+            // 嗅探期间：页面加载完不代表视频开始加载。这里只读 video 的当前地址
+            // （hls.js/jwplayer 会把真实源挂在它上面），绝不替用户点任何东西——
+            // 播放按钮位置千奇百怪，模拟点击经常点错（点广告、点暂停、跳页），只能由用户自己点
+            if (sniffActive) {
+                sniffPageLoaded = true;
+                mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 3_000L);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 6_500L);
+                mHandler.sendEmptyMessageDelayed(MSG_SNIFF_COLLECT, 11_000L);
+                sniffPageGen++;
             }
+            LOG.i("onPageFinished url:" + url);
         }
 
         WebResourceResponse checkIsVideo(String url, HashMap<String, String> headers) {
@@ -2279,8 +3275,10 @@ public class PlayFragment extends BaseLazyFragment {
                 return null;
             }
 
+            if (sniffActive) sniffInterceptCount++;
             boolean isFilter = VideoParseRuler.isFilter(webUrl, url);
             if (isFilter) {
+                if (sniffActive) sniffFilterCount++;
                 LOG.i("shouldInterceptLoadRequest filter:" + url);
                 return null;
             }
@@ -2293,6 +3291,7 @@ public class PlayFragment extends BaseLazyFragment {
                 ad = Boolean.TRUE.equals(loadedUrls.get(url));
             }
 
+            if (ad && sniffActive) sniffAdCount++;
             if (!ad) {
                 if (checkVideoFormat(url)) {
                     loadFoundVideoUrls.add(url);
@@ -2301,12 +3300,22 @@ public class PlayFragment extends BaseLazyFragment {
                     if (loadFoundCount.incrementAndGet() == 1) {
                         url = loadFoundVideoUrls.poll();
                         mHandler.removeMessages(100);
+                        // 嗅探成功：撤掉超时，否则 20 秒后会把已经开始的播放打断
+                        mHandler.removeMessages(MSG_SNIFF_TIMEOUT);
+                        mHandler.removeMessages(MSG_SNIFF_COLLECT);
+                        mHandler.removeMessages(MSG_SNIFF_GIVEUP);
+                        sniffActive = false;
+                        hideSniffWindow();
                         String cookie = CookieManager.getInstance().getCookie(url);
                         if (!TextUtils.isEmpty(cookie))
                             headers.put("Cookie", " " + cookie);//携带cookie
                         playUrl(url, headers);
                         stopLoadWebView(false);
                     }
+                } else if (sniffActive) {
+                    // 像媒体却没被判定成可播：多半是 .ts/.m4s 分片（页面用 hls.js 拼流），
+                    // 记下来，嗅探失败时能说明「只看到分片、没看到清单」
+                    noteSniffSuspect(url);
                 }
             }
 

@@ -3,18 +3,17 @@ package com.github.tvbox.osc.ui.activity
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.View
-import androidx.core.content.ContextCompat
 import com.blankj.utilcode.util.ClipboardUtils
 import com.blankj.utilcode.util.LogUtils
 import com.blankj.utilcode.util.ToastUtils
 import com.chad.library.adapter.base.BaseQuickAdapter
 import com.github.tvbox.osc.R
 import com.github.tvbox.osc.api.ApiConfig
+import com.github.tvbox.osc.api.ApiConfig.PrefetchCallback
+import com.github.tvbox.osc.api.SubsCacheManager
 import com.github.tvbox.osc.api.SubscriptionChecker
 import com.github.tvbox.osc.base.BaseVbActivity
 import com.github.tvbox.osc.bean.Source
@@ -28,6 +27,7 @@ import com.github.tvbox.osc.ui.dialog.SubsciptionDialog
 import com.github.tvbox.osc.ui.dialog.SubsciptionDialog.OnSubsciptionListener
 import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.LocalImport
+import com.github.tvbox.osc.util.SubsCache
 import com.github.tvbox.osc.util.Utils
 import com.google.android.material.navigation.NavigationBarView
 import com.google.gson.JsonObject
@@ -57,11 +57,19 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     private var pendingLocalChecked = false
     private val checker = SubscriptionChecker.get()
 
-    /** 订阅加载进度：只做非阻塞提示，加载期间列表照常操作 */
-    private val loadHandler = Handler(Looper.getMainLooper())
-    private val hideLoadStatusTask = Runnable { clearLoadStatus() }
+    /**
+     * 订阅加载进度：进度只显示在对应卡片的缓存提示里（不再占标题栏下面一整条），
+     * 这里只保留「哪一轮加载」与「哪个地址在加载」两个标记，加载期间列表照常操作。
+     */
     private var loadRound = 0
     private var loadingUrl: String? = null
+    /**
+     * 缓存任务监听：任务跑在应用级单例里，页面只是观察者。
+     * 切到别的页面不中断，回到订阅页重新注册就能接着看到进度。
+     */
+    private val cacheListener = SubsCacheManager.Listener { onCacheJobChanged() }
+    /** 当前使用的订阅被重新缓存过：返回首页时要重新解析一次配置 */
+    private var cacheRefreshPending = false
 
     override fun init() {
 
@@ -124,25 +132,11 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         }
 
         mSubscriptionAdapter.setOnItemChildClickListener { _: BaseQuickAdapter<*, *>?, view: View, position: Int ->
-            LogUtils.d("删除订阅")
-            if (view.id == R.id.iv_del) {
-                val subscription = mSubscriptions[position]
-                if (subscription.isBuiltIn) {
-                    ToastUtils.showShort("内置订阅不能删除")
-                    return@setOnItemChildClickListener
-                }
-                if (subscription.isChecked || subscription.url == mSelectedUrl) {
-                    ToastUtils.showShort("不能删除当前使用的订阅")
-                    return@setOnItemChildClickListener
-                }
-                XPopup.Builder(this@SubscriptionActivity)
-                    .asConfirm("删除订阅", "确定删除订阅吗？") {
-                        mSubscriptions.removeAt(position)
-                        // 同步清掉它的检测记录，别让状态条上的数量对不上
-                        subscription.url?.let { checker.removeResults(listOf(it)) }
-                        //删除/选择只刷新,不触发重新排序
-                        mSubscriptionAdapter.notifyDataSetChanged()
-                    }.show()
+            if (position !in mSubscriptions.indices) return@setOnItemChildClickListener
+            val subscription = mSubscriptions[position]
+            when (view.id) {
+                R.id.tv_cache_action -> cacheSubscription(subscription, force = SubsCache.isCached(subscription.url))
+                R.id.tv_check_action -> checkSingleSubscription(subscription)
             }
         }
 
@@ -169,23 +163,33 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         mSubscriptionAdapter.onItemLongClickListener =
             BaseQuickAdapter.OnItemLongClickListener { adapter: BaseQuickAdapter<*, *>?, view: View, position: Int ->
                 val item = mSubscriptions[position]
+                val actions = ArrayList<String>()
+                actions.add(if (item.isTop) "取消置顶" else "置顶")
+                actions.add("重命名")
+                actions.add("复制地址")
+                if (SubsCache.canCache(item.url)) {
+                    if (SubsCache.isCached(item.url)) {
+                        actions.add("重新缓存（更新采集站、爬虫）")
+                        actions.add("清除缓存（恢复自动更新）")
+                    } else {
+                        actions.add("缓存该订阅（切换时直读本地）")
+                    }
+                }
+                // 删除从卡片右上角挪到这里：内置和当前使用中的不能删，干脆不显示这一项
+                if (!item.isBuiltIn && !item.isChecked && item.url != mSelectedUrl) {
+                    actions.add("删除订阅")
+                }
                 XPopup.Builder(this)
                     .atView(view.findViewById(R.id.tv_name))
                     .hasShadowBg(false)
-                    .asAttachList(
-                        arrayOf(
-                            if (item.isTop) "取消置顶" else "置顶",
-                            "重命名",
-                            "复制地址"
-                        ), null
-                    ) { index: Int, _: String? ->
-                        when (index) {
-                            0 -> {
+                    .asAttachList(actions.toTypedArray(), null) { _: Int, text: String? ->
+                        when (text) {
+                            "置顶", "取消置顶" -> {
                                 item.isTop = !item.isTop
                                 mSubscriptions[position] = item
                                 mSubscriptionAdapter.setNewData(mSubscriptions)
                             }
-                            1 -> {
+                            "重命名" -> {
                                 XPopup.Builder(this)
                                     .asInputConfirm(
                                         "更改为",
@@ -193,27 +197,155 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
                                         item.name,
                                         "新的订阅名",
                                         { text ->
-                                            if (!TextUtils.isEmpty(text)) {
-                                                if (text.trim { it <= ' ' }.length > 8) {
-                                                    ToastUtils.showShort("不要过长,不方便记忆")
-                                                } else {
-                                                    item.name = text.trim { it <= ' ' }
-                                                    mSubscriptionAdapter.notifyItemChanged(position)
-                                                }
+                                            // 不限制字数：卡片里名称超长会自动省略号显示
+                                            val newName = text?.trim { it <= ' ' }
+                                            if (!newName.isNullOrEmpty()) {
+                                                item.name = newName
+                                                mSubscriptionAdapter.notifyItemChanged(position)
                                             }
                                         },
                                         null,
                                         R.layout.dialog_input
                                     ).show()
                             }
-                            2 -> {
+                            "复制地址" -> {
                                 ClipboardUtils.copyText(mSubscriptions.get(position).url)
                                 ToastUtils.showLong("已复制")
                             }
+                            "缓存该订阅（切换时直读本地）" -> cacheSubscription(item, false)
+                            "重新缓存（更新采集站、爬虫）" -> cacheSubscription(item, true)
+                            "清除缓存（恢复自动更新）" -> confirmClearCache(item)
+                            "删除订阅" -> deleteSubscription(item)
                         }
                     }.show()
                 true
             }
+    }
+
+    /** 删除订阅：当前使用中的、内置的都不允许删 */
+    private fun deleteSubscription(subscription: Subscription) {
+        LogUtils.d("删除订阅")
+        val position = mSubscriptions.indexOf(subscription)
+        if (position < 0) return
+        if (subscription.isBuiltIn) {
+            ToastUtils.showShort("内置订阅不能删除")
+            return
+        }
+        if (subscription.isChecked || subscription.url == mSelectedUrl) {
+            ToastUtils.showShort("不能删除当前使用的订阅")
+            return
+        }
+        XPopup.Builder(this@SubscriptionActivity)
+            .asConfirm("删除订阅", "确定删除订阅吗？本地缓存也会一起清掉。") {
+                mSubscriptions.removeAt(position)
+                // 同步清掉它的检测记录，别让状态条上的数量对不上
+                subscription.url?.let { checker.removeResults(listOf(it)) }
+                // 缓存文件留在私有目录里没人再用，顺手删掉，免得越攒越大
+                SubsCache.clear(subscription.url)
+                //删除/选择只刷新,不触发重新排序
+                mSubscriptionAdapter.notifyDataSetChanged()
+            }.show()
+    }
+
+    /**
+     * 「缓存该订阅 / 重新缓存」：把配置和爬虫存进本地私有目录。
+     *
+     * <p>缓存过的订阅会被标记成「只读本地」：下次切过来直接读这份缓存，不再联网、
+     * 也不在后台刷新。要更新采集站或爬虫，就再点一次「重新缓存」。
+     * 配置文件与 ApiConfig 用的是同一份（filesDir/MD5(地址)），不会多存一份。</p>
+     *
+     * @param force true = 重新下载并覆盖（重新缓存）
+     */
+    private fun cacheSubscription(subscription: Subscription, force: Boolean) {
+        val url = subscription.url ?: return
+        if (!SubsCache.canCache(url)) {
+            ToastUtils.showShort("内置/本地订阅无需缓存")
+            return
+        }
+        val manager = SubsCacheManager.get()
+        val name = displayName(subscription)
+        // 同一张卡片在跑的时候再点 = 停止；别的订阅在跑不影响这一条，可以同时缓存多个
+        if (manager.isRunning(url)) {
+            manager.stop(url)
+            mSubscriptionAdapter.notifyDataSetChanged()
+            ToastUtils.showShort("已停止缓存「$name」")
+            return
+        }
+        manager.start(url, name, force) { job ->
+            // 页面可能已经销毁（切走了），任务本身还在后台跑，这里只管提示
+            if (isFinishing || isDestroyed) return@start
+            mSubscriptionAdapter.notifyDataSetChanged()
+            // 进度/结果都看卡片里那行缓存提示，顶部不再单独占一条状态
+            if (job.state == SubsCacheManager.STATE_OK) {
+                // 当前正在用的订阅被重新缓存了，回首页要按新缓存重新解析一次
+                if (url == mSelectedUrl) cacheRefreshPending = true
+                val info = SubsCache.shortInfo(url)
+                val detail = when {
+                    info.isNotEmpty() -> "（$info）"
+                    job.message.isNotEmpty() -> "（${job.message}）"
+                    else -> ""
+                }
+                ToastUtils.showShort("「$name」已缓存到本地$detail")
+            } else {
+                ToastUtils.showLong("「$name」缓存失败：${job.message}")
+            }
+        }
+        mSubscriptionAdapter.notifyDataSetChanged()
+    }
+
+    /** 缓存任务状态变化（主线程）：只刷新卡片，进度就显示在卡片自己的缓存提示里 */
+    private fun onCacheJobChanged() {
+        if (isFinishing || isDestroyed) return
+        mSubscriptionAdapter.notifyDataSetChanged()
+    }
+
+    private fun confirmClearCache(subscription: Subscription) {
+        val url = subscription.url ?: return
+        val name = displayName(subscription)
+        XPopup.Builder(this)
+            .asConfirm(
+                "清除缓存",
+                "将删除「$name」的本地缓存，之后切换到这个订阅会重新联网下载。"
+            ) {
+                SubsCache.clear(url)
+                if (url == mSelectedUrl) cacheRefreshPending = false
+                mSubscriptionAdapter.notifyDataSetChanged()
+                ToastUtils.showShort("已清除「$name」的本地缓存")
+            }
+            .show()
+    }
+
+    /**
+     * 单条检测：只校验这张卡片对应的订阅能不能真正加载。
+     *
+     * <p>和标题栏的「检测订阅」共用同一张结果表，但不清空别的订阅的检测结果、
+     * 也不触发整体重排，适合「只想确认这一个源现在还活着」。</p>
+     */
+    private fun checkSingleSubscription(subscription: Subscription) {
+        val url = subscription.url
+        if (!isCheckable(url)) {
+            ToastUtils.showShort("内置本地配置无法检测")
+            return
+        }
+        val name = displayName(subscription)
+        val started = checker.checkSingle(name, url, Runnable {
+            if (isFinishing || isDestroyed) return@Runnable
+            val item = checker.getItem(url)
+            val ok = item != null && item.ok
+            val detail = item?.detail.orEmpty()
+            val text = when {
+                ok && detail.isNotEmpty() -> "「$name」$detail"
+                ok -> "「$name」可用"
+                detail.isEmpty() -> "「$name」不可用"
+                else -> "「$name」不可用：$detail"
+            }
+            // 结果也走卡片里的状态行（可用/不可用），这里只补一句轻提示
+            ToastUtils.showShort(text)
+            refreshCheckStatus()
+        })
+        if (!started) {
+            ToastUtils.showLong("整轮检测正在进行，请先停止再单测这个订阅")
+        }
     }
 
     private fun pickFile(checked: Boolean) {
@@ -266,7 +398,8 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
             addSub2List(name, url, checked)
             mSubscriptionAdapter.setNewData(mSubscriptions)
         } else if (url.startsWith("http")) {
-            showLoadingDialog()
+            // 这里的转圈只是「读取订阅配置、判断单线路/多线路/多仓」，不下爬虫
+            showLoadingDialog("正在读取订阅，解析线路与仓库…")
             OkGo.get<String>(url)
                 .tag("get_subscription")
                 .execute(object : AbsCallback<String?>() {
@@ -427,70 +560,56 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
     }
 
     /**
-     * 切到某个订阅后开始预取它的配置与爬虫，并给一条非阻塞的进度提示。
+     * 切到某个订阅后开始预取它的配置与爬虫。
      *
-     * 不用弹窗：进度只占标题栏下面一条，加载期间列表照常能滚动、能点别的订阅，
-     * 也能继续检测订阅。再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。
+     * <p>进度不再占标题栏下面那条：加载阶段与缓存进度都显示在**这张卡片自己的**
+     * 状态行/缓存提示里，列表照常能滚动、能点别的订阅，也能继续检测订阅。
+     * 再点别的订阅会作废上一轮的回调，不会出现两条进度互相覆盖。</p>
      */
     private fun startSubscriptionPrefetch(subscription: Subscription) {
         val url = subscription.url ?: return
         val round = ++loadRound
+        // 缓存过并标记为只读本地的订阅：切过去直接用本地配置，这一步不该再联网
+        if (SubsCache.isOffline(url)) {
+            loadingUrl = null
+            mSubscriptionAdapter.setLoading(null, null)
+            mSubscriptionAdapter.notifyDataSetChanged()
+            val info = SubsCache.shortInfo(url)
+            ToastUtils.showShort(
+                "「${displayName(subscription)}」使用本地缓存" + if (info.isEmpty()) "" else "（$info）"
+            )
+            return
+        }
         if (!isRemoteSubscription(url)) {
             // 本地/内置订阅没有下载成本，不需要进度提示
             loadingUrl = null
-            mSubscriptionAdapter.setLoadingUrl(null)
-            clearLoadStatus()
+            mSubscriptionAdapter.setLoading(null, null)
+            mSubscriptionAdapter.notifyDataSetChanged()
             return
         }
         loadingUrl = url
-        mSubscriptionAdapter.setLoadingUrl(url)
+        mSubscriptionAdapter.setLoading(url, null)
         mSubscriptionAdapter.notifyDataSetChanged()
-        showLoadStatus("正在加载「${displayName(subscription)}」…", true)
         ApiConfig.get().prefetchConfig(url, object : ApiConfig.PrefetchCallback {
             override fun onPrefetchProgress(stage: String) {
                 if (round != loadRound) return
-                showLoadStatus("「${displayName(subscription)}」$stage", true)
+                mSubscriptionAdapter.setLoading(url, stage)
+                mSubscriptionAdapter.notifyDataSetChanged()
             }
 
             override fun onPrefetchDone(success: Boolean, message: String) {
                 if (round != loadRound) return
                 loadingUrl = null
-                mSubscriptionAdapter.setLoadingUrl(null)
+                mSubscriptionAdapter.setLoading(null, null)
                 mSubscriptionAdapter.notifyDataSetChanged()
                 if (success) {
                     val detail = if (TextUtils.isEmpty(message)) "" else "（$message）"
-                    showLoadStatus("「${displayName(subscription)}」已加载完成$detail", false)
+                    ToastUtils.showShort("「${displayName(subscription)}」已加载完成$detail")
                 } else {
-                    showLoadStatus("「${displayName(subscription)}」加载失败：$message", false, true)
+                    ToastUtils.showLong("「${displayName(subscription)}」加载失败：$message")
                 }
             }
         })
-    }
-
-    /** 刷新标题栏下方的加载状态条（running=true 显示滚动进度条，false 显示结果后自动收起） */
-    private fun showLoadStatus(text: String, running: Boolean, error: Boolean = false) {
-        if (isFinishing || isDestroyed) return
-        loadHandler.removeCallbacks(hideLoadStatusTask)
-        mBinding.llLoadStatus.visibility = View.VISIBLE
-        mBinding.pbLoad.visibility = if (running) View.VISIBLE else View.GONE
-        mBinding.tvLoadStatus.text = text
-        val colorRes = when {
-            error -> R.color.red
-            running -> R.color.text_sub_foreground
-            else -> R.color.check_ok
-        }
-        mBinding.tvLoadStatus.setTextColor(ContextCompat.getColor(this, colorRes))
-        if (!running) {
-            // 结束那一句只停留几秒，别一直占位置；失败提示多留一会儿便于看清原因
-            loadHandler.postDelayed(hideLoadStatusTask, if (error) 6000 else 2500)
-        }
-    }
-
-    private fun clearLoadStatus() {
-        loadHandler.removeCallbacks(hideLoadStatusTask)
-        if (isFinishing || isDestroyed) return
-        mBinding.llLoadStatus.visibility = View.GONE
-        mBinding.pbLoad.visibility = View.GONE
     }
 
     /** 标题栏「检测订阅」：按 TVBox 自己的加载链路逐个校验订阅能否真正加载 */
@@ -600,7 +719,10 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         // 已经删掉的订阅不该继续占着统计数字
         checker.retainResults(mSubscriptions.mapNotNull { it.url })
         checker.addListener(this)
+        SubsCacheManager.get().addListener(cacheListener)
         refreshCheckStatus()
+        // 页面重建后，把还在跑的缓存任务重新显示出来（进度在卡片里，顶部不再有状态条）
+        mSubscriptionAdapter.notifyDataSetChanged()
         // 检测在后台跑完、页面当时不在前台：回来后补上重排与结果
         if (!checker.isRunning && checker.isResultPending) {
             checker.consumeResult()
@@ -949,6 +1071,7 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onPause()
         // 只取消界面刷新，不断检测：检测本身在应用级单例里跑，切页面/回桌面都继续
         checker.removeListener(this)
+        SubsCacheManager.get().removeListener(cacheListener)
         // 更新缓存。注意 mSelectedUrl 为空时绝对不能写：那会把首页正在用的数据源地址清掉，
         // 下次冷启动 loadConfig 直接以"地址为空"收场，首页一片空白。
         if (!TextUtils.isEmpty(mSelectedUrl)) {
@@ -959,10 +1082,13 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
 
     override fun finish() {
         val destination = destinationAfterFinish
-        if (destination != null || (!TextUtils.isEmpty(mSelectedUrl) && mBeforeUrl != mSelectedUrl)) {
+        val switched = !TextUtils.isEmpty(mSelectedUrl) && mBeforeUrl != mSelectedUrl
+        // 换了订阅，或者当前订阅被重新缓存过，首页都得按新配置重新解析一次
+        val reload = switched || cacheRefreshPending
+        if (destination != null || reload) {
             val intent = Intent(this, MainActivity::class.java)
             intent.putExtra(MainActivity.EXTRA_START_DESTINATION, destination ?: R.id.navigation_home)
-            if (mBeforeUrl != mSelectedUrl) {
+            if (reload) {
                 // 切换了订阅源: 配置已写盘, 让首页直接走本地缓存秒开, 后台再静默刷新
                 intent.putExtra(IntentKey.CACHE_CONFIG_CHANGED, true)
                 intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TASK
@@ -985,7 +1111,6 @@ class SubscriptionActivity : BaseVbActivity<ActivitySubscriptionBinding>(),
         super.onDestroy()
         OkGo.getInstance().cancelTag("get_subscription")
         OkGo.getInstance().cancelTag(CLEANUP_SUBSCRIPTIONS_TAG)
-        loadHandler.removeCallbacksAndMessages(null)
         // 检测请求不打 tag、也不在这里取消：离开页面后它还要继续跑完
     }
 }

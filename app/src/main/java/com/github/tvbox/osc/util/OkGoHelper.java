@@ -8,6 +8,7 @@ import static okhttp3.ConnectionSpec.RESTRICTED_TLS;
 import android.graphics.Bitmap;
 
 import com.github.catvod.net.SSLCompat;
+import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.picasso.MyOkhttpDownLoader;
 import com.github.tvbox.osc.util.urlhttp.BrotliInterceptor;
@@ -36,7 +37,6 @@ import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.dnsoverhttps.DnsOverHttps;
 import okhttp3.internal.Util;
-import okhttp3.internal.Version;
 import xyz.doikki.videoplayer.exo.ExoMediaSourceHelper;
 
 public class OkGoHelper {
@@ -67,6 +67,9 @@ public class OkGoHelper {
         builder.dns(dnsOverHttps);
 
         ExoMediaSourceHelper.getInstance(App.getInstance()).setOkClient(builder.build());
+        // 播放器也要跟接口用同一个 UA：源站做 UA 白名单时，Exo 原来发的
+        // "ExoPlayerLib/2.18.7..." 会被回一个网页，解析不出容器就报 3002
+        ExoMediaSourceHelper.getInstance(App.getInstance()).setUserAgent(ApiConfig.apiUserAgent());
     }
 
     public static DnsOverHttps dnsOverHttps = null;
@@ -156,7 +159,10 @@ public class OkGoHelper {
             th.printStackTrace();
         }
 
-        HttpHeaders.setUserAgent(Version.userAgent());
+        // 全局 UA 跟随设置里的「接口 User-Agent」：OkGo 是所有直连源（type 0/1/4）取片单、
+        // 详情、搜索的主通道，之前固定成 okhttp 库版本，设置里换 UA 对它们完全无效——
+        // 这正是「选了 UA 还是被源站当成别的客户端」的根因。
+        HttpHeaders.setUserAgent(ApiConfig.apiUserAgent());
 
         OkHttpClient okHttpClient = builder.build();
         OkGo.getInstance().setOkHttpClient(okHttpClient);
@@ -171,6 +177,16 @@ public class OkGoHelper {
         initPicasso(okHttpClient);
     }
 
+    /** 设置页改完 UA 后立即同步到 OkGo 全局头，不必重启；显式设置 UA 的请求仍以自己的为准。 */
+    public static void applyUserAgent() {
+        try {
+            HttpHeaders.setUserAgent(ApiConfig.apiUserAgent());
+            // 播放器（Exo 数据源）同步换 UA，设置里改完下一集就生效
+            ExoMediaSourceHelper.getInstance(App.getInstance()).setUserAgent(ApiConfig.apiUserAgent());
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+    }
     static void initPicasso(OkHttpClient client) {
         // OkGo 继续用共享 dispatcher 的高并发（多源并发搜索依赖较高的 per-host 并发）
         client.dispatcher().setMaxRequestsPerHost(32);

@@ -1484,12 +1484,18 @@ public class DetailActivity extends BaseVbActivity<ActivityDetailBinding> {
     }
 
     /**
-     * 用系统播放器打开当前集数: 直接通过 ACTION_VIEW 拉起系统"用以下应用打开"面板,
-     * 面板内已包含系统播放器 / MX 播放器 / VLC 等, 由用户自行选择, 无需再单独列出各播放器
+     * 用外部播放器打开当前集数。
+     * 设置里指定了默认外部播放器（按包名，可以是设备上任意能播视频的应用）时直接调起它；
+     * 没指定时仍通过 ACTION_VIEW 拉起系统"用以下应用打开"面板，由用户自行选择。
      */
     private void showExternalPlayerChooser() {
         if (playFragment == null) {
             ToastUtils.showShort("请开启预览后再用外部播放器");
+            return;
+        }
+        String preferPkg = Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "");
+        if (!TextUtils.isEmpty(preferPkg)) {
+            playFragment.playExternalByPackage(preferPkg);
             return;
         }
         playFragment.playExternal(0);

@@ -2,19 +2,27 @@
 buildscript {
     ext.kotlin_version = '1.9.24'
     repositories {
-        gradlePluginPortal()
-        google()
-        mavenCentral()
-        // 阿里云镜像只在本地用：CI 上它会返回 502，直接让 :classpath 解析失败
+        // 顺序很关键：gradlePluginPortal() 在国内基本不可达（实测 20s 无响应），
+        // 排在前面会让每次构建都先挂死在那里等超时。本项目只用 AGP + Kotlin 插件，
+        // google / mavenCentral / 阿里云都能拿到，所以直接不查插件门户。
+        // 阿里云只在本地用：CI 上它会返回 502，会拖垮 :classpath 解析。
         if (System.getenv("CI") == null) {
-            maven { url "https://maven.aliyun.com/repository/releases" }
+            maven { url "https://maven.aliyun.com/repository/google" }
             maven { url "https://maven.aliyun.com/repository/public" }
         }
+        google()
+        mavenCentral()
         maven { url "https://jitpack.io" }
     }
     dependencies {
         classpath "com.android.tools.build:gradle:8.5.2"
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+        // Chaquopy：官方 CPython for Android 集成。本项目以前是手工把 target 里的
+        // libpython3.11.so 拆进 jniLibs、把 stdlib/site-packages 打成 assets zip、
+        // 首次启动解压到私有目录，再配一层自写 JNI 桥；改成插件后这些全由它管，
+        // 依赖用 pip 声明，改 C 代码也不用再手工 NDK 重编。
+        // 16.1.0 支持 AGP 7.0-8.13、Python 3.8-3.13，本项目 AGP 8.5.2 正好在范围内。
+        classpath "com.chaquo.python:gradle:16.1.0"
 
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
