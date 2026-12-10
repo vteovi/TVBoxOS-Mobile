@@ -19,9 +19,12 @@ import com.github.tvbox.osc.util.AES;
 import com.github.tvbox.osc.util.AdBlocker;
 import com.github.tvbox.osc.util.DefaultConfig;
 import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.JarDownloader;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.LocalProxy;
 import com.github.tvbox.osc.util.MD5;
+import com.github.tvbox.osc.util.SniffRule;
+import com.github.tvbox.osc.util.SniffRules;
 import com.github.tvbox.osc.util.VideoParseRuler;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -68,6 +71,13 @@ public class ApiConfig {
     private List<IJKCode> ijkCodes;
     private String spider = null;
     public String wallpaper = "";
+    /**
+     * 每个订阅地址最近一次预下载的爬虫 jar 地址，取消缓存时用。
+     *
+     * <p>以前是单个字段，同时缓存多个订阅时会被后来者覆盖，「停止」就会取消错 jar
+     * （或者干脆取消不掉）。</p>
+     */
+    private final Map<String, String> prefetchJars = new ConcurrentHashMap<>();
 
     private SourceBean emptyHome = new SourceBean();
 
@@ -78,8 +88,31 @@ public class ApiConfig {
 
     private JarLoader jarLoader = new JarLoader();
     private JsLoader jsLoader = new JsLoader();
+    /** 内置 CPython 3.8 执行的 .py 爬虫源（与 jar / js 并列的第三种） */
+    private com.github.tvbox.osc.util.py.PyLoader pyLoader = new com.github.tvbox.osc.util.py.PyLoader();
 
-    private String userAgent = "okhttp/3.15";
+    /** 接口请求的默认 UA（原版 TVBox 用的就是它） */
+    public static final String DEFAULT_API_UA = "okhttp/3.15";
+
+    /**
+     * 接口/配置/爬虫程序下载用的 UA，设置页可自定义，空则用 {@link #DEFAULT_API_UA}。
+     *
+     * 有些源站按 UA 做客户端白名单（只给自家 APP 或 OK影视 / fongmi 这类放行），
+     * 换成被放行的 UA 通常就能取到数据；但按 sign / 包名校验的源改 UA 也无效。
+     * 每次请求现读 Hawk，改完设置立刻生效（已下载的订阅配置缓存仍是旧的）。
+     */
+    public static String apiUserAgent() {
+        try {
+            String ua = Hawk.get(HawkConfig.API_UA, "");
+            if (ua != null) {
+                ua = ua.trim();
+                if (ua.length() > 0) return ua;
+            }
+        } catch (Throwable ignored) {
+            // Hawk 未初始化时按默认值走
+        }
+        return DEFAULT_API_UA;
+    }
 
     private String requestAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9";
 
@@ -225,7 +258,7 @@ public class ApiConfig {
         OkGo.<String>get(configUrl)
                 // 检测要能及时止损: 默认超时下, 几个挂掉的地址就能把整轮检测拖上几分钟
                 .client(com.github.catvod.net.OkHttp.client(8000))
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
@@ -255,6 +288,23 @@ public class ApiConfig {
                 });
     }
 
+    /**
+     * 把「不像配置」的返回内容整理成一段可读提示（HTML 去标签、压空白、截断）。
+     *
+     * <p>源站按客户端白名单拒绝时，返回的往往是一段中文说明或一张错误页，
+     * 这时只说「解析配置失败」会让人误以为是网络问题。JSON 内容不贴原文（字段缺失没参考价值）。
+     */
+    private static String describeNonConfig(String body) {
+        if (TextUtils.isEmpty(body)) return "";
+        String text = body.trim();
+        if (text.startsWith("{") || text.startsWith("[")) return "";
+        text = text.replaceAll("<[^>]+>", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (text.isEmpty()) return "";
+        if (text.length() > 160) text = text.substring(0, 160) + "…";
+        return "\n源站返回：" + text;
+    }
     private String describeCheckError(Response<String> response) {
         int code = response.code();
         if (code > 0) return "HTTP " + code;
@@ -356,10 +406,18 @@ public class ApiConfig {
             new android.os.Handler(android.os.Looper.getMainLooper());
 
     public void prefetchConfig(final String apiUrl) {
-        prefetchConfig(apiUrl, null);
+        prefetchConfig(apiUrl, false, null);
     }
 
     public void prefetchConfig(final String apiUrl, final PrefetchCallback callback) {
+        prefetchConfig(apiUrl, false, callback);
+    }
+
+    /**
+     * @param force true = 忽略已有缓存与已下载的爬虫，重新下载并覆盖。
+     *              订阅页的「重新缓存」用它更新采集站与爬虫；普通切换订阅传 false。
+     */
+    public void prefetchConfig(final String apiUrl, final boolean force, final PrefetchCallback callback) {
         if (TextUtils.isEmpty(apiUrl)) {
             notifyPrefetchDone(callback, false, "订阅地址为空");
             return;
@@ -368,14 +426,33 @@ public class ApiConfig {
             notifyPrefetchDone(callback, true, "本地订阅无需下载"); // 本地/内置配置，没有下载成本
             return;
         }
-        notifyPrefetchProgress(callback, "正在下载订阅配置…");
+        notifyPrefetchProgress(callback, force ? "正在重新下载订阅配置…" : "正在下载订阅配置…");
         // 调用方是订阅列表的点击回调（主线程）：磁盘读写、md5、json 解析一律挪到后台
         jarLoadExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                doPrefetchConfig(apiUrl, callback);
+                doPrefetchConfig(apiUrl, force, callback);
             }
         });
+    }
+
+    /** 订阅页「停止」：把配置下载和爬虫下载一起取消 */
+    public void cancelPrefetch(String apiUrl) {
+        try {
+            OkGo.getInstance().cancelTag(prefetchTag(apiUrl));
+        } catch (Throwable ignored) {
+        }
+        String jar = prefetchJars.remove(apiUrl);
+        if (!TextUtils.isEmpty(jar)) {
+            try {
+                JarDownloader.get().cancel(jar);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static String prefetchTag(String apiUrl) {
+        return "prefetch:" + (apiUrl == null ? "" : apiUrl);
     }
 
     private static void notifyPrefetchProgress(final PrefetchCallback callback, final String stage) {
@@ -405,14 +482,14 @@ public class ApiConfig {
         });
     }
 
-    private void doPrefetchConfig(final String apiUrl, final PrefetchCallback callback) {
+    private void doPrefetchConfig(final String apiUrl, final boolean force, final PrefetchCallback callback) {
         final String cacheName = MD5.encode(apiUrl);
         final File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName);
         final File meta = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + cacheName + ".meta");
-        if (cache.exists() && cache.length() > 0) {
+        if (!force && cache.exists() && cache.length() > 0) {
             // 配置已经缓存过（以前用过这个订阅），那就只预热它依赖的 jar
             notifyPrefetchProgress(callback, "已有本地缓存，正在准备爬虫…");
-            prefetchSpiderJar(readTextFile(cache), callback);
+            prefetchSpiderJar(apiUrl, readTextFile(cache), false, "", callback);
             return;
         }
         String[] resolved = resolveConfigUrl(apiUrl);
@@ -420,7 +497,8 @@ public class ApiConfig {
         final String configKey = resolved[1];
         final String apiUrlFinal = apiUrl;
         OkGo.<String>get(configUrl)
-                .headers("User-Agent", userAgent)
+                .tag(prefetchTag(apiUrlFinal))
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
@@ -431,10 +509,17 @@ public class ApiConfig {
                                 notifyPrefetchDone(callback, false, "订阅内容为空");
                                 return;
                             }
+                            // 先校验再落盘：写进一份坏配置，下次切过来连解析都过不去，
+                            // 而且「重新缓存」会把原来还能用的缓存盖掉
+                            CheckOutcome outcome = validateCacheContent(json);
+                            if (!outcome.ok) {
+                                notifyPrefetchDone(callback, false, outcome.detail);
+                                return;
+                            }
                             writeConfigCache(cache, json);
                             writeCacheMeta(meta, MD5.string2MD5(json), System.currentTimeMillis());
                             notifyPrefetchProgress(callback, "配置已下载，正在准备爬虫…");
-                            prefetchSpiderJar(json, callback);
+                            prefetchSpiderJar(apiUrlFinal, json, force, outcome.detail, callback);
                         } catch (Throwable th) {
                             th.printStackTrace();
                             notifyPrefetchDone(callback, false, "订阅解析失败");
@@ -474,78 +559,92 @@ public class ApiConfig {
      * 所以回到首页时加载这一步直接命中缓存，省掉一次几 MB 的下载。
      * 下载同样先落临时文件再改名，成功与否都不影响正式流程。
      */
-    private void prefetchSpiderJar(String configJson, final PrefetchCallback callback) {
+    private void prefetchSpiderJar(final String apiUrl, String configJson, final boolean force,
+                                   final String okMessage, final PrefetchCallback callback) {
         if (TextUtils.isEmpty(configJson)) {
-            notifyPrefetchDone(callback, true, "");
+            notifyPrefetchDone(callback, true, okMessage);
             return;
         }
         try {
             JsonObject info = new Gson().fromJson(configJson, JsonObject.class);
             if (info == null) {
-                notifyPrefetchDone(callback, true, "");
+                notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
             String spiderStr = DefaultConfig.safeJsonString(info, "spider", "");
             if (TextUtils.isEmpty(spiderStr)) {
-                notifyPrefetchDone(callback, true, "");
+                notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
-            String jarUrl = spiderStr.split(";md5;")[0].trim();
+            String[] parts = spiderStr.split(";md5;");
+            String jarUrl = parts[0].trim();
+            String md5 = parts.length > 1 ? parts[1].trim() : "";
             if (!jarUrl.startsWith("http")) { // img+/空地址交给正式加载逻辑处理
-                notifyPrefetchDone(callback, true, "");
+                notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
-            final File jar = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
-            if (jar.exists() && jar.length() > 0) {
-                notifyPrefetchDone(callback, true, "");
+            prefetchJars.put(apiUrl, jarUrl);
+            final File jar = JarDownloader.cacheFile(jarUrl);
+            // 重新缓存要拿到上游最新的一版爬虫，所以不命中已有文件（下载器仍是下完才替换）
+            if (!force && jar.exists() && jar.length() > 0) {
+                notifyPrefetchDone(callback, true, okMessage);
                 return;
             }
             notifyPrefetchProgress(callback, "正在下载爬虫程序…");
-            final File tmp = new File(jar.getAbsolutePath() + ".prefetch.tmp");
-            OkGo.<File>get(jarUrl)
-                    .headers("User-Agent", userAgent)
-                    .headers("Accept", requestAccept)
-                    .execute(new AbsCallback<File>() {
-                        @Override
-                        public File convertResponse(okhttp3.Response response) throws Throwable {
-                            File dir = jar.getParentFile();
-                            if (dir != null && !dir.exists()) dir.mkdirs();
-                            if (tmp.exists()) tmp.delete();
-                            FileOutputStream fos = new FileOutputStream(tmp);
-                            try {
-                                fos.write(response.body().bytes());
-                                fos.flush();
-                            } finally {
-                                try {
-                                    fos.close();
-                                } catch (Throwable ignore) {
-                                }
-                            }
-                            return tmp;
-                        }
+            // 交给应用级下载器：可续传、会自动重试，切换页面/退到后台都不中断，进度实时可见
+            JarDownloader.get().download(jarUrl, md5, force, new JarDownloader.Callback() {
+                @Override
+                public void onProgress(long downloaded, long total) {
+                    notifyPrefetchProgress(callback, "正在下载爬虫程序 " + JarDownloader.progressText(downloaded, total));
+                }
 
-                        @Override
-                        public void onSuccess(Response<File> response) {
-                            File f = response.body();
-                            if (f != null && f.exists() && f.length() > 0) {
-                                if (jar.exists()) jar.delete();
-                                if (!f.renameTo(jar)) f.delete();
-                            }
-                            notifyPrefetchDone(callback, true, "");
-                        }
-
-                        @Override
-                        public void onError(Response<File> response) {
-                            super.onError(response);
-                            if (tmp.exists()) tmp.delete();
-                            // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
-                            notifyPrefetchDone(callback, true, "爬虫下载失败，首次加载时会重试");
-                        }
-                    });
+                @Override
+                public void onDone(boolean ok, File file, String message) {
+                    prefetchJars.remove(apiUrl);
+                    if (ok) {
+                        notifyPrefetchDone(callback, true, okMessage);
+                        return;
+                    }
+                    // 配置已经就绪，只是爬虫没下好：回首页首次加载时会再下一遍
+                    String warn = TextUtils.isEmpty(okMessage)
+                            ? "爬虫下载失败（" + message + "），首次加载时会重试"
+                            : okMessage + "；爬虫下载失败（" + message + "），首次加载会重试";
+                    notifyPrefetchDone(callback, true, warn);
+                }
+            });
         } catch (Throwable th) {
             th.printStackTrace();
-            notifyPrefetchDone(callback, true, "");
+            notifyPrefetchDone(callback, true, okMessage);
         }
+    }
+
+    /**
+     * 写缓存前的宽松校验：只要求是一份能认出来的 TVBox 配置。
+     *
+     * <p>比 {@link #validateConfigContent} 松是有意的：那边是「检测」的判定标准，
+     * 用来给人看可用/不可用；这里只是防止把 HTML 错误页、空内容写进缓存。
+     * 源字段写得不规范（比如 type 写成字符串）的配置在正式加载里仍能用，不该被这里否掉。</p>
+     */
+    private static CheckOutcome validateCacheContent(String content) {
+        if (content == null || content.trim().isEmpty()) {
+            return new CheckOutcome(false, "订阅内容为空");
+        }
+        JsonObject info;
+        try {
+            info = new Gson().fromJson(content, JsonObject.class);
+        } catch (Throwable th) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        if (info == null) {
+            return new CheckOutcome(false, "不是有效的 JSON 配置");
+        }
+        int sites = jsonArraySize(info, "sites");
+        if (sites > 0) return new CheckOutcome(true, "已缓存 " + sites + " 个源");
+        int lines = jsonArraySize(info, "urls");
+        if (lines > 0) return new CheckOutcome(true, "已缓存 " + lines + " 条线路");
+        int stores = jsonArraySize(info, "storeHouse");
+        if (stores > 0) return new CheckOutcome(true, "已缓存 " + stores + " 个仓库");
+        return new CheckOutcome(false, "不像 TVBox 配置（没有 sites/urls/storeHouse）");
     }
 
     /** 读一个小的文本文件（订阅配置），失败返回空串 */
@@ -653,13 +752,13 @@ public class ApiConfig {
         String configUrl = resolved[0];
         String configKey = resolved[1];
         OkGo.<String>get(configUrl)
-                .headers("User-Agent", userAgent)
+                .headers("User-Agent", apiUserAgent())
                 .headers("Accept", requestAccept)
                 .execute(new AbsCallback<String>() {
                     @Override
                     public void onSuccess(Response<String> response) {
+                        String json = response.body();
                         try {
-                            String json = response.body();
                             String hash = MD5.string2MD5(json);
                             // 内容没变：跳过重新解析，不打扰 UI（cacheHit 时尤其重要，避免无谓闪烁）
                             if (cacheHit && hash != null && hash.equals(cachedHash)) {
@@ -683,7 +782,9 @@ public class ApiConfig {
                         } catch (Throwable th) {
                             th.printStackTrace();
                             if (!cacheHit) {
-                                callback.error("解析配置失败");
+                                // 源站返回的不是配置（常见于「本接口仅限 XX 客户端使用」这类
+                                // 拒绝页），把可读文字带出来，用户才知道该换源还是该换 UA。
+                                callback.error("解析配置失败" + describeNonConfig(json));
                             }
                         }
                     }
@@ -775,7 +876,7 @@ public class ApiConfig {
      * dex 加载本身仍然串行（见 JarLoader.load 的锁），因为类加载器是整表替换，
      * 但这一步不涉及网络，不会拖慢下载。
      */
-    private static final ExecutorService jarLoadExecutor = Executors.newFixedThreadPool(3,
+    private static final ExecutorService jarLoadExecutor = Executors.newFixedThreadPool(4,
             new java.util.concurrent.ThreadFactory() {
                 @Override
                 public Thread newThread(Runnable r) {
@@ -941,85 +1042,103 @@ public class ApiConfig {
         boolean isJarInImg = jarUrl.startsWith("img+");
         jarUrl = jarUrl.replace("img+", "");
         final String jarUrlLog = jarUrl;
-        final boolean jarInImg = isJarInImg;
-        OkGo.<File>get(jarUrl)
-                .headers("User-Agent", userAgent)
-                .headers("Accept", requestAccept)
-                .execute(new AbsCallback<File>() {
-
+        if (isJarInImg) {
+            // img+ 是把 jar 藏在图片接口后面（响应是文本再 base64），链路特殊，仍走原路径
+            downloadImgJar(cache, jarUrlLog, jarKey, loadSeq, callback);
+            return;
+        }
+        // 普通 http 爬虫交给应用级下载器：断点续传、自动重试，切换页面/退到后台都不中断，
+        // 首页和订阅页还能实时显示进度。下载器里已经是「先写 .part，校验通过才替换」。
+        JarDownloader.get().download(jarUrlLog, md5, false, new JarDownloader.Callback() {
             @Override
-            public File convertResponse(okhttp3.Response response) throws Throwable {
-                File cacheDir = cache.getParentFile();
-                if (!cacheDir.exists())
-                    cacheDir.mkdirs();
-                // 先写临时文件，下载完整后再替换正式缓存。
-                // 之前是直接覆盖 csp_xxx.jar：下载到一半断网、被超时打断或进程被杀，
-                // 就会把上一份能用的 jar 换成一个残缺文件，下次启动校验不过再重下，
-                // 于是永远卡在"下载中"这一步。写临时文件后，旧 jar 在下载期间始终完好。
-                File tmp = new File(cache.getAbsolutePath() + ".tmp");
-                if (tmp.exists())
-                    tmp.delete();
-                FileOutputStream fos = new FileOutputStream(tmp);
-                try {
-                    if (jarInImg) {
-                        String respData = response.body().string();
-                        byte[] imgJar = getImgJar(respData);
-                        fos.write(imgJar);
-                    } else {
-                        fos.write(response.body().bytes());
-                    }
-                    fos.flush();
-                } finally {
-                    try {
-                        fos.close();
-                    } catch (Throwable ignore) {
-                    }
-                }
-                return tmp;
+            public void onProgress(long downloaded, long total) {
+                // 进度由 JarDownloader 的应用级监听器广播给页面，这里不用管
             }
 
             @Override
-            public void onSuccess(Response<File> response) {
-                final File tmp = response.body();
-                // 校验一下内容：错误页、半截文件在这一步挡掉，不让它污染缓存
-                if (tmp == null || !tmp.exists() || !looksLikeJar(tmp)) {
-                    if (tmp != null && tmp.exists())
-                        tmp.delete();
-                    System.out.println("csp.jar 下载内容异常, 保留旧缓存: " + jarUrlLog);
+            public void onDone(boolean ok, File file, String message) {
+                if (!ok || file == null || !file.exists()) {
+                    System.out.println("csp.jar 下载失败: " + jarUrlLog + " -> " + message);
+                    // 下载失败时若本地还留着上次可用的 jar(比如网络抖动), 先加载旧缓存兜底,
+                    // 不让首页空转; 后续重新进首页/冷启动时会再校验更新。
                     loadJarFileAsync(cache, jarKey, loadSeq, callback);
                     return;
                 }
-                if (cache.exists() && !cache.delete()) {
-                    System.out.println("csp.jar 旧缓存删除失败: " + cache.getAbsolutePath());
-                }
-                final File target = tmp.renameTo(cache) ? cache : tmp;
-                // dex 加载（老机型首次优化要好几秒）不能占着 OkGo 的下载回调线程：
-                // 下载线程要尽快空出来接后面的请求，加载交给 jar 线程池排队
-                jarLoadExecutor.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (jarLoader.load(target.getAbsolutePath(), jarKey, loadSeq)) {
-                            callback.success();
-                        } else {
-                            // 便于定位: 若是错误页而非 jar, 这里的大小/文件头会很明显
-                            System.out.println("csp.jar 加载失败: " + target.getAbsolutePath()
-                                    + " 大小=" + target.length() + " 来源=" + jarUrlLog);
-                            callback.error("");
-                        }
-                    }
-                });
-            }
-
-            @Override
-            public void onError(Response<File> response) {
-                super.onError(response);
-                System.out.println("csp.jar 下载失败: " + jarUrlLog + " -> "
-                        + (response.getException() != null ? response.getException().getMessage() : ""));
-                // 下载失败时若本地还留着上次可用的 jar(比如网络抖动), 先加载旧缓存兜底,
-                // 不让首页空转; 后续重新进首页/冷启动时会再校验更新。
-                loadJarFileAsync(cache, jarKey, loadSeq, callback);
+                jarLoaderLoad(file, jarKey, loadSeq, callback, jarUrlLog);
             }
         });
+    }
+
+    /** dex 加载统一放到 jar 线程池：绝不在下载/网络回调线程里做阻塞加载 */
+    private void jarLoaderLoad(final File target, final String jarKey, final long loadSeq,
+                               final LoadConfigCallback callback, final String source) {
+        jarLoadExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (jarLoader.load(target.getAbsolutePath(), jarKey, loadSeq)) {
+                    callback.success();
+                } else {
+                    // 便于定位: 若是错误页而非 jar, 这里的大小/文件头会很明显
+                    System.out.println("csp.jar 加载失败: " + target.getAbsolutePath()
+                            + " 大小=" + target.length() + " 来源=" + source);
+                    callback.error("");
+                }
+            }
+        });
+    }
+
+    /** img+ 形式的爬虫：jar 藏在图片接口后面，响应是文本，取出 base64 再解码 */
+    private void downloadImgJar(final File cache, final String jarUrl, final String jarKey,
+                                final long loadSeq, final LoadConfigCallback callback) {
+        OkGo.<File>get(jarUrl)
+                .headers("User-Agent", apiUserAgent())
+                .headers("Accept", requestAccept)
+                .execute(new AbsCallback<File>() {
+                    @Override
+                    public File convertResponse(okhttp3.Response response) throws Throwable {
+                        File cacheDir = cache.getParentFile();
+                        if (!cacheDir.exists()) cacheDir.mkdirs();
+                        // 先写临时文件，下载完整后再替换正式缓存：中途断网/进程被杀不会毁掉旧 jar
+                        File tmp = new File(cache.getAbsolutePath() + ".img.tmp");
+                        if (tmp.exists()) tmp.delete();
+                        FileOutputStream fos = new FileOutputStream(tmp);
+                        try {
+                            String respData = response.body().string();
+                            fos.write(getImgJar(respData));
+                            fos.flush();
+                        } finally {
+                            try {
+                                fos.close();
+                            } catch (Throwable ignore) {
+                            }
+                        }
+                        return tmp;
+                    }
+
+                    @Override
+                    public void onSuccess(Response<File> response) {
+                        final File tmp = response.body();
+                        if (tmp == null || !tmp.exists() || !looksLikeJar(tmp)) {
+                            if (tmp != null && tmp.exists()) tmp.delete();
+                            System.out.println("csp.jar(img) 下载内容异常, 保留旧缓存: " + jarUrl);
+                            loadJarFileAsync(cache, jarKey, loadSeq, callback);
+                            return;
+                        }
+                        if (cache.exists() && !cache.delete()) {
+                            System.out.println("csp.jar 旧缓存删除失败: " + cache.getAbsolutePath());
+                        }
+                        final File target = tmp.renameTo(cache) ? cache : tmp;
+                        jarLoaderLoad(target, jarKey, loadSeq, callback, jarUrl);
+                    }
+
+                    @Override
+                    public void onError(Response<File> response) {
+                        super.onError(response);
+                        System.out.println("csp.jar(img) 下载失败: " + jarUrl + " -> "
+                                + (response.getException() != null ? response.getException().getMessage() : ""));
+                        loadJarFileAsync(cache, jarKey, loadSeq, callback);
+                    }
+                });
     }
 
     /** 在 jar 线程池里加载一个已经落盘的 jar，失败就回调 error，绝不在回调线程里做阻塞加载 */
@@ -1340,8 +1459,19 @@ public class ApiConfig {
         //video parse rule for host
         if (infoJson.has("rules")) {
             VideoParseRuler.clearRule();
+            SniffRules.clear();
             for(JsonElement oneHostRule : infoJson.getAsJsonArray("rules")) {
                 JsonObject obj = (JsonObject) oneHostRule;
+                // 新格式（Fongmi/CatVod）：除了判断「算不算视频」，还能指定进页面后先跑哪段脚本、
+                // 点哪个元素。Fongmi 的嗅探之所以能点对播放按钮，靠的就是订阅里这条 click 选择器，
+                // 不是客户端瞎猜位置。没有这条规则时我们一个都不点。
+                SniffRule sniffRule = SniffRule.parse(obj);
+                if (sniffRule != null && sniffRule.hasAction()) {
+                    SniffRules.add(sniffRule);
+                    LOG.i("嗅探规则 " + sniffRule.getName()
+                            + " click=" + sniffRule.getClick().size()
+                            + " script=" + sniffRule.getScript().size());
+                }
                 if (obj.has("host")) {
                     String host = obj.get("host").getAsString();
                     if (obj.has("rule")) {
@@ -1531,6 +1661,11 @@ public class ApiConfig {
     public Spider getCSP(SourceBean sourceBean) {
         boolean js = sourceBean.getApi().endsWith(".js") || sourceBean.getApi().contains(".js?");
         if (js) return jsLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
+        // .py 源交给内置 CPython 3.8 运行时执行；jar 源仍然走 jarLoader（有些 py 源会顺带配 jar，
+        // 但 api 指向 .py 时脚本才是真入口，jar 只是历史残留）
+        if (com.github.tvbox.osc.util.py.PyLoader.isPython(sourceBean.getApi())) {
+            return pyLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt());
+        }
         return jarLoader.getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
     }
 
@@ -1545,7 +1680,11 @@ public class ApiConfig {
         try {
             // js 型源的代理是实例方法(见 JsSpider.proxyLocal), 走 jarLoader 永远拿不到;
             // 新版 spider 会把地址拼成 ?do=js, 必须按 do 分发。
-            if ("js".equals(param.get("do"))) {
+            if ("py".equals(param.get("do"))) {
+                // Python 源里的 getProxyUrl()/base.localProxy.Proxy.getUrl() 会拼出
+                // http://127.0.0.1:<port>/proxy?do=py&siteKey=xxx，由内置 CPython 实例处理
+                rs = pyLoader.proxyInvoke(param);
+            } else if ("js".equals(param.get("do"))) {
                 rs = jsLoader.proxyInvoke(param);
             } else {
                 rs = jarLoader.proxyInvoke(param);

@@ -22,12 +22,14 @@ import com.github.tvbox.osc.ui.dialog.LiveApiDialog
 import com.github.tvbox.osc.ui.dialog.ResetAppDialog
 import com.github.tvbox.osc.ui.dialog.SelectDialog
 import com.github.tvbox.osc.util.FastClickCheckUtil
+import com.github.tvbox.osc.util.ExternalPlayerHelper
 import com.github.tvbox.osc.util.AppResetHelper
 import com.github.tvbox.osc.util.BackupManager
 import com.github.tvbox.osc.util.FileUtils
 import com.github.tvbox.osc.util.HawkConfig
 import com.github.tvbox.osc.util.HistoryHelper
 import com.github.tvbox.osc.util.OkGoHelper
+import com.github.tvbox.osc.util.py.NativePythonEngine
 import com.github.tvbox.osc.util.PlayerHelper
 import com.github.tvbox.osc.util.PosterStyleHelper
 import com.github.tvbox.osc.util.LocalImport
@@ -154,6 +156,10 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             HistoryHelper.getHistoryNumName(Hawk.get(HawkConfig.HISTORY_NUM, 0))
         mBinding.tvScaleType.text = PlayerHelper.getScaleName(Hawk.get(HawkConfig.PLAY_SCALE, 0))
         mBinding.tvPlay.text = PlayerHelper.getPlayerName(Hawk.get(HawkConfig.PLAY_TYPE, 0))
+        mBinding.tvExternalPlayer.text = ExternalPlayerHelper.displayName(
+            Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "") ?: "",
+            Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, "") ?: ""
+        )
         mBinding.tvRenderType.text =
             PlayerHelper.getRenderName(Hawk.get(HawkConfig.PLAY_RENDER, 0))
 
@@ -284,6 +290,44 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
             jumpActivity(DeviceSyncActivity::class.java)
         }
 
+        refreshPythonStatus()
+        refreshApiUaStatus()
+
+        mBinding.llPython.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            if (!NativePythonEngine.isAvailable()) {
+                ToastUtils.showShort("当前安装包未内置 Python 运行时")
+                return@setOnClickListener
+            }
+            if (NativePythonEngine.isRuntimeReady()) {
+                ToastUtils.showShort("Python 运行时就绪，.py 爬虫源可以直接使用")
+                return@setOnClickListener
+            }
+            ToastUtils.showShort("正在初始化 Python 运行时，稍候…")
+            Thread {
+                // selfCheck 会把失败原因带回来（含 Chaquopy 首次启动的原始异常），
+                // 弹窗里可长按复制，不用再让用户去抓 logcat
+                val result = NativePythonEngine.selfCheck(this@SettingActivity)
+                runOnUiThread {
+                    refreshPythonStatus()
+                    if (result.startsWith("不可用")) {
+                        androidx.appcompat.app.AlertDialog.Builder(this@SettingActivity)
+                            .setTitle("Python 运行时不可用")
+                            .setMessage(result)
+                            .setPositiveButton("知道了", null)
+                            .show()
+                    } else {
+                        ToastUtils.showShort("Python 运行时就绪")
+                    }
+                }
+            }.start()
+        }
+
+        mBinding.llApiUa.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            showUaPicker()
+        }
+
         mBinding.llDns.setOnClickListener { v: View? ->
             FastClickCheckUtil.check(v)
             val dohUrl = Hawk.get(HawkConfig.DOH_URL, 0)
@@ -408,6 +452,12 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
                 }
             }, renders, defaultPos)
             dialog.show()
+        }
+
+        // 外部播放默认播放器：选具体播放器后，点「外部播放」直接拉起，不再询问
+        mBinding.llExternalPlayer.setOnClickListener { v: View? ->
+            FastClickCheckUtil.check(v)
+            showExternalPlayerPicker()
         }
 
         mBinding.llRender.setOnClickListener { v: View? ->
@@ -624,6 +674,88 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
         }
     }
 
+    /** 内置 UA 预设：都是各家客户端真实发出的串，源站白名单多半就比这几个 */
+    private val uaPresetLabels = arrayOf(
+        "okhttp/3.15（TVBox · 影视TV）",
+        "okhttp/3.12.13（OK影视 3.x）",
+        "okhttp/5.5.1（FongMi 当前）",
+        "okhttp（只匹配前缀）",
+        "Chrome 151 桌面版"
+    )
+
+    private val uaPresetValues = arrayOf(
+        "okhttp/3.15",
+        "okhttp/3.12.13",
+        "okhttp/5.5.1",
+        "okhttp",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
+    )
+
+    /** 先让用户从内置 UA 里挑，最后一项才是自己手输。 */
+    private fun showUaPicker() {
+        val current = Hawk.get(HawkConfig.API_UA, "") ?: ""
+        val labels = ArrayList(uaPresetLabels.toList())
+        labels.add("自定义输入…")
+        val currentIndex = uaPresetValues.indexOf(current).let { if (it < 0) 0 else it }
+        val dialog = SelectDialog<String>(this)
+        dialog.setTip("接口 User-Agent")
+        dialog.setAdapter(object : SelectDialogInterface<String?> {
+            override fun click(value: String?, pos: Int) {
+                dialog.dismiss()
+                if (pos >= uaPresetValues.size) showUaInputDialog()
+                else applyApiUa(uaPresetValues[pos])
+            }
+
+            override fun getDisplay(name: String?): String = name ?: ""
+        }, SelectDialogAdapter.stringDiff, labels, currentIndex)
+        dialog.show()
+    }
+
+    /** 自由输入任意 UA，留空即恢复默认。 */
+    private fun showUaInputDialog() {
+        XPopup.Builder(this@SettingActivity)
+            .isDarkTheme(Utils.isDarkTheme())
+            .asInputConfirm(
+                "自定义 User-Agent",
+                "留空恢复默认（okhttp/3.15）；改动后需重新加载订阅",
+                Hawk.get(HawkConfig.API_UA, ""),
+                "okhttp/3.15",
+                { text ->
+                    applyApiUa((text ?: "").trim())
+                },
+                null,
+                R.layout.dialog_input
+            ).show()
+    }
+
+    private fun applyApiUa(ua: String) {
+        Hawk.put(HawkConfig.API_UA, ua)
+        // OkGo 的全局头是静态的，改完要立刻同步，否则直连源还在用旧的 UA
+        OkGoHelper.applyUserAgent()
+        refreshApiUaStatus()
+        ToastUtils.showShort(if (ua.isEmpty()) "已恢复默认 UA，立即生效" else "已切换为 $ua，立即生效")
+    }
+
+    /** 设置页显示自定义接口 UA（空 = 默认 okhttp/3.15）。 */
+    private fun refreshApiUaStatus() {
+        val ua = Hawk.get(HawkConfig.API_UA, "") ?: ""
+        mBinding.tvApiUa.text = when {
+            ua.isEmpty() -> "默认"
+            ua.startsWith("Mozilla/") -> "Chrome"
+            else -> shortSourceName(ua, "默认")
+        }
+    }
+
+    /** 设置页显示内置 CPython 运行时的状态（未内置 / 点击初始化 / 已就绪）。 */
+    private fun refreshPythonStatus() {
+        mBinding.tvPythonStatus.text = when {
+            !NativePythonEngine.isAvailable() -> "未内置"
+            NativePythonEngine.isRuntimeReady() -> "已就绪"
+            NativePythonEngine.lastError.isNotEmpty() -> "初始化失败（点击查看原因）"
+            else -> "点击初始化"
+        }
+    }
+
     private fun pickLiveSource() {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -715,6 +847,51 @@ class SettingActivity : BaseVbActivity<ActivitySettingBinding>() {
                 }, 1500)
             }
         })
+    }
+
+    /**
+     * 「外部播放器」选择框：第一项固定是「系统选择器」，后面是设备上**所有**能接住
+     * 视频地址的应用（原生 queryIntentActivities 查出来的，不只 MX/VLC 那几个）。
+     * 按包名记住选择，点「外部播放」时直接调起它。
+     */
+    private fun showExternalPlayerPicker() {
+        val currentPkg = Hawk.get(HawkConfig.EXTERNAL_PLAYER_PKG, "") ?: ""
+        val currentLabel = Hawk.get(HawkConfig.EXTERNAL_PLAYER_LABEL, "") ?: ""
+        val packages = ArrayList<String>()
+        val labelOf = HashMap<String, String>()
+        packages.add("")
+        labelOf[""] = "系统选择器（每次点「外部播放」时挑应用）"
+        for (player in ExternalPlayerHelper.listVideoPlayers()) {
+            if (packages.contains(player.packageName)) continue
+            packages.add(player.packageName)
+            labelOf[player.packageName] = player.label
+        }
+        // 选过但设备上已经找不到（卸载了）：仍留一项，让用户看得见并能改回系统选择器
+        if (currentPkg.isNotEmpty() && !packages.contains(currentPkg)) {
+            packages.add(currentPkg)
+            labelOf[currentPkg] = ExternalPlayerHelper.displayName(currentPkg, currentLabel) + " · 当前选择"
+        }
+        val defaultPos = packages.indexOf(currentPkg).let { if (it < 0) 0 else it }
+        val dialog = SelectDialog<String>(this@SettingActivity)
+        dialog.setTip("外部播放器")
+        dialog.setAdapter(object : SelectDialogInterface<String?> {
+            override fun click(value: String?, pos: Int) {
+                dialog.dismiss()
+                val pkg = packages.getOrNull(pos) ?: ""
+                val label = if (pkg.isEmpty()) "" else (labelOf[pkg] ?: "")
+                Hawk.put(HawkConfig.EXTERNAL_PLAYER_PKG, pkg)
+                Hawk.put(HawkConfig.EXTERNAL_PLAYER_LABEL, label)
+                mBinding.tvExternalPlayer.text = ExternalPlayerHelper.displayName(pkg, label)
+                ToastUtils.showShort(
+                    if (pkg.isEmpty()) "已恢复为每次询问" else "已设为 $label，点「外部播放」直接使用"
+                )
+            }
+
+            override fun getDisplay(value: String?): String {
+                return labelOf[value ?: ""] ?: (value ?: "")
+            }
+        }, SelectDialogAdapter.stringDiff, packages, defaultPos)
+        dialog.show()
     }
 
     private fun getHomeRecName(type: Int): String {

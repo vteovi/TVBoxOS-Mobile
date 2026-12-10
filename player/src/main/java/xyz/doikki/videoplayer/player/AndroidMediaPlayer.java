@@ -222,7 +222,7 @@ public class AndroidMediaPlayer extends AbstractPlayer implements MediaPlayer.On
 
     @Override
     public boolean onError(MediaPlayer mp, int what, int extra) {
-        PlayerError.set("系统播放器失败：" + PlayerError.describeMediaError(what, extra));
+        PlayerError.set("系统播放器失败：" + PlayerError.describeMediaError(what, extra), what);
         mPlayerEventListener.onError();
         return true;
     }

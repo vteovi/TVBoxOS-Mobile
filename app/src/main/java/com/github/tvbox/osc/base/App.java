@@ -77,6 +77,10 @@ public class App extends MultiDexApplication {
         cleanCorruptNativeLibs();
         // 加载订阅源
         loadSubscriptions();
+        // 内置 CPython 冷启动要几秒（解压 + 初始化 + 预导入 requests）。
+        // 等首屏和订阅加载完再在后台备好，用户真正点开 .py 源时就不用等。
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                () -> com.github.tvbox.osc.util.py.NativePythonEngine.warmUp(this), 1200L);
     }
 
     private void initParams() {

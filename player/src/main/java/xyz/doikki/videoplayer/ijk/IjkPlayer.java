@@ -216,7 +216,8 @@ public class IjkPlayer extends AbstractPlayer implements IMediaPlayer.OnErrorLis
     @Override
     public boolean onError(IMediaPlayer mp, int what, int extra) {
         // 错误码在回调里被丢掉就再也拿不到了，先记下来给界面展示
-        PlayerError.set("IJK 播放失败：" + PlayerError.describeMediaError(what, extra));
+        // what 也一起记下来：-10000 是 IJK 内核级失败，界面上要据此去探测地址
+        PlayerError.set("IJK 播放失败：" + PlayerError.describeMediaError(what, extra), what);
         mPlayerEventListener.onError();
         return true;
     }

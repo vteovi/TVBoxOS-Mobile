@@ -38,7 +38,9 @@ import com.github.tvbox.osc.ui.dialog.SelectDialog
 import com.github.tvbox.osc.ui.dialog.TipDialog
 import com.github.tvbox.osc.util.DefaultConfig
 import com.github.tvbox.osc.util.HawkConfig
+import com.github.tvbox.osc.util.JarDownloader
 import com.github.tvbox.osc.util.PosterStyleHelper
+import com.github.tvbox.osc.util.SubsCache
 import com.github.tvbox.osc.util.Utils
 import com.github.tvbox.osc.viewmodel.SourceViewModel
 import com.lxj.xpopup.XPopup
@@ -353,7 +355,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
     }
 
     private fun loadConfig(){
-        ApiConfig.get().loadConfig(onlyConfigChanged, object : LoadConfigCallback {
+        // 订阅页显式「缓存」过、并标成只读本地的订阅：首次/切换都直接读本地缓存，
+        // 不再后台联网刷新 —— 想更新采集站或爬虫，回订阅页点「重新缓存」。
+        val cacheOnly = onlyConfigChanged || SubsCache.isOffline(Hawk.get(HawkConfig.API_URL, ""))
+        ApiConfig.get().loadConfig(cacheOnly, object : LoadConfigCallback {
 
             override fun retry() {
                 mHandler.post { initData() }
@@ -392,13 +397,52 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
      */
     private val jarWatchdogTask = Runnable {
         if (jarInitOk) return@Runnable
+        // 下载还在跑就继续等：几 MB 的爬虫在慢速网络上本来就要几分钟，原来 20 秒一到
+        // 就报「超时」把首页放过去，看起来就像「下载被中断 / 每次都要重下」。
+        // 但也不是无限等：本次停留超过 3 分钟仍然没下完，才放开让用户先看列表。
+        val task = JarDownloader.get().current()
+        val overBudget = jarWaitStart > 0 &&
+                System.currentTimeMillis() - jarWaitStart > JAR_WAIT_MAX_MS
+        if (task != null && task.isRunning && !overBudget) {
+            scheduleJarWatchdog()
+            return@Runnable
+        }
         jarInitOk = true
         ToastUtils.showShort("订阅源加载超时，先跳过（部分数据源可能不可用）")
         initData()
     }
 
+    /**
+     * 爬虫下载进度：下载器是应用级的，切页面/退到后台都继续下，
+     * 回到首页只要还有下载在跑，这里就把进度接着显示出来。
+     */
+    /** 本次「等 jar」的起点：进度条每跳一次就续期，超过上限才放弃等待 */
+    private var jarWaitStart = 0L
+
+    private val jarProgressListener = object : JarDownloader.Listener {
+        override fun onProgress(url: String, downloaded: Long, total: Long) {
+            showJarProgress("正在下载爬虫 " + JarDownloader.progressText(downloaded, total))
+        }
+
+        override fun onFinished(url: String, ok: Boolean) {
+            showJarProgress("")
+        }
+    }
+
+    /** 进度写在加载中状态的动画下面；没在显示加载中就算了（列表已经能看了） */
+    private fun showJarProgress(text: String) {
+        if (!isAdded || view == null) return
+        try {
+            val tip = mBinding.root.findViewById<TextView>(R.id.tv_loading_tip) ?: return
+            tip.text = text
+            tip.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        } catch (ignore: Throwable) {
+        }
+    }
+
     private fun scheduleJarWatchdog() {
         if (jarInitOk) return
+        if (jarWaitStart <= 0) jarWaitStart = System.currentTimeMillis()
         mHandler.removeCallbacks(jarWatchdogTask)
         mHandler.postDelayed(jarWatchdogTask, JAR_WATCHDOG_MS)
     }
@@ -488,6 +532,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                     }
                 })
         }
+        // 实例是缓存的：换错误文案时必须同步刷新，否则第二次会继续显示上一条
+        errorTipDialog!!.setTipText(msg)
         if (!errorTipDialog!!.isShowing) errorTipDialog!!.show()
     }
 
@@ -608,6 +654,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onPause() {
         super.onPause()
+        // 只退订进度显示，下载任务本身是应用级的，不会因为离开首页停掉
+        JarDownloader.get().removeListener(jarProgressListener)
         // 只取消"超时/重试/自愈"这类定时任务，不清空整个消息队列：
         // initData 是 postDelayed(50ms) 接着跑下一步的，清空队列会把它一起丢掉；
         // 一旦此刻配置回调已经回来过（尤其缓存命中那次），首页就再没人重新初始化 ——
@@ -619,6 +667,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
 
     override fun onResume() {
         super.onResume()
+        // 回到首页就订阅下载进度：如果上次离开时爬虫还在下，这里能接着看到进度
+        JarDownloader.get().addListener(jarProgressListener)
+        // 在别的页面停留期间不该消耗这次的等待预算，回来重新计时
+        jarWaitStart = 0L
         // 设置页可能刚改过「显示视图切换按钮」，回到首页时同步一下
         updateViewSwitch()
         if (firstResume) {
@@ -760,6 +812,8 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         const val BLANK_WATCHDOG_MS = 15_000L
         /** jar 超过这个时间还没回调（下载卡住/包体大、首次 dex 优化慢），先跳过等 jar 这一步 */
         const val JAR_WATCHDOG_MS = 20_000L
+        /** 只要下载还在跑就一直续期，最多等这么久（3 分钟）再放弃 */
+        const val JAR_WAIT_MAX_MS = 180_000L
     }
 
     private fun queryHistory() {

@@ -32,7 +32,7 @@ import com.google.android.exoplayer2.util.MimeTypes;
 import com.google.android.exoplayer2.util.Util;
 
 import java.io.File;
-import java.lang.reflect.Field;
+import java.util.HashMap;
 import java.util.Map;
 
 import okhttp3.OkHttpClient;
@@ -41,15 +41,28 @@ public final class ExoMediaSourceHelper {
 
     private static volatile ExoMediaSourceHelper sInstance;
 
-    private final String mUserAgent;
     private final Context mAppContext;
-    private OkHttpDataSource.Factory mHttpDataSourceFactory;
+    /**
+     * 设置页配的「接口 User-Agent」。为空时退回 Exo 自带的 UA。
+     *
+     * <p>以前这里固定用 {@link Util#getUserAgent}（ExoPlayerLib/2.18.7 ...），源站做 UA 白名单时
+     * 会被当成「非影视 App」直接回一个网页，Exo 拿到网页解析不出容器，报的就是 3002。</p>
+     */
+    private String mDefaultUserAgent;
+    /** 本集播放地址自带的 UA，只对本条生效，下一条地址会清掉 */
+    private String mRequestUserAgent;
+    /** 本集的请求头（Referer / Cookie 等），同样只对本条生效 */
+    private Map<String, String> mRequestHeaders;
     private OkHttpClient mOkClient = null;
     private Cache mCache;
 
     private ExoMediaSourceHelper(Context context) {
         mAppContext = context.getApplicationContext();
-        mUserAgent = Util.getUserAgent(mAppContext, mAppContext.getApplicationInfo().name);
+    }
+
+    /** 设置页改了 UA 后调用：下一条播放地址立刻用新 UA（不用重启 App） */
+    public void setUserAgent(String userAgent) {
+        mDefaultUserAgent = userAgent == null ? "" : userAgent.trim();
     }
 
     public static ExoMediaSourceHelper getInstance(Context context) {
@@ -84,6 +97,13 @@ public final class ExoMediaSourceHelper {
     }
 
     public MediaSource getMediaSource(String uri, Map<String, String> headers, boolean isCache, int errorCode) {
+        // 每条地址都从干净状态开始：上一集/上一个源的 Referer、Cookie、UA 绝不能带过来。
+        // 原来 setHeaders 只在 headers 非空时才覆盖 Factory，导致「有头的视频」播完后，
+        // 后面没带头的视频会继续用上一集被反射改掉的 UA 和默认请求头，被 CDN 拒成网页。
+        mRequestUserAgent = null;
+        mRequestHeaders = null;
+        setHeaders(headers);
+
         Uri contentUri = Uri.parse(uri);
         if ("rtmp".equals(contentUri.getScheme())) {
             return new ProgressiveMediaSource.Factory(new RtmpDataSource.Factory())
@@ -97,9 +117,6 @@ public final class ExoMediaSourceHelper {
             factory = getCacheDataSourceFactory();
         } else {
             factory = getDataSourceFactory();
-        }
-        if (mHttpDataSourceFactory != null) {
-            setHeaders(headers);
         }
         if (errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED) {
             MediaItem.Builder builder = new MediaItem.Builder().setUri(uri);
@@ -172,36 +189,40 @@ public final class ExoMediaSourceHelper {
      * @return A new HttpDataSource factory.
      */
     private DataSource.Factory getHttpDataSourceFactory() {
-        if (mHttpDataSourceFactory == null) {
-            mHttpDataSourceFactory = new OkHttpDataSource.Factory(mOkClient)
-                    .setUserAgent(mUserAgent)/*
-                    .setAllowCrossProtocolRedirects(true)*/;
+        // 每次播放都按当前 UA / 请求头新建 Factory（对象很轻，只是配置）：
+        // 既不会把上一集的请求头串到下一集，也能让设置里改的 UA 立即生效
+        OkHttpDataSource.Factory factory = new OkHttpDataSource.Factory(mOkClient)
+                .setUserAgent(currentUserAgent());
+        if (mRequestHeaders != null && !mRequestHeaders.isEmpty()) {
+            factory.setDefaultRequestProperties(mRequestHeaders);
         }
-        return mHttpDataSourceFactory;
+        return factory;
     }
 
+    private String currentUserAgent() {
+        if (!TextUtils.isEmpty(mRequestUserAgent)) return mRequestUserAgent;
+        if (!TextUtils.isEmpty(mDefaultUserAgent)) return mDefaultUserAgent;
+        return Util.getUserAgent(mAppContext, mAppContext.getApplicationInfo().name);
+    }
+
+    /**
+     * 只把本集的请求头记下来，不再反射改 Factory 的字段。
+     * 播放地址自带的 UA 优先级最高（源站专门给这条地址要求的），其次是设置里的 UA。
+     */
     private void setHeaders(Map<String, String> headers) {
-        if (headers != null && headers.size() > 0) {
-            //如果发现用户通过header传递了UA，则强行将HttpDataSourceFactory里面的userAgent字段替换成用户的
-            if (headers.containsKey("User-Agent")) {
-                String value = headers.remove("User-Agent");
-                if (!TextUtils.isEmpty(value)) {
-                    try {
-                        Field userAgentField = mHttpDataSourceFactory.getClass().getDeclaredField("userAgent");
-                        userAgentField.setAccessible(true);
-                        userAgentField.set(mHttpDataSourceFactory, value.trim());
-                    } catch (Exception e) {
-                        //ignore
-                    }
-                }
+        if (headers == null || headers.isEmpty()) return;
+        HashMap<String, String> copy = new HashMap<>();
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            String k = entry.getKey();
+            String v = entry.getValue();
+            if (k == null || v == null) continue;
+            if ("User-Agent".equalsIgnoreCase(k)) {
+                mRequestUserAgent = v.trim();
+            } else {
+                copy.put(k, v.trim());
             }
-            for (String k : headers.keySet()) {
-                String v = headers.get(k);
-                if (v != null)
-                    headers.put(k, v.trim());
-            }
-            mHttpDataSourceFactory.setDefaultRequestProperties(headers);
         }
+        mRequestHeaders = copy;
     }
 
     public void setCache(Cache cache) {
