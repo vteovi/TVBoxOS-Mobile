@@ -8,23 +8,32 @@
     android:gravity="center_horizontal"
     tools:context=".ui.activity.SubscriptionActivity">
 
-    <!-- 高度必须写死：ImmersionBar 的 titleBar() 只在 height 是具体值时才把状态栏高度
-         补进 LayoutParams；wrap_content 时只加 paddingTop，标题会被整体下推，
-         上方空出一大块。45dp 与设置页保持一致。
-         childVerticalPadding 必须归零：TitleBar 默认给标题上下各 15dp 内边距，
-         45dp 高度下文字只剩 15dp 可用，标题会被上下截断。 -->
+    <!-- 标题栏高度写死 45dp（ImmersionBar 只在 height 为具体值时才把状态栏高度补进
+         LayoutParams）。标题不用 TitleBar 自带的 title/titleGravity：start 会把内置
+         TextView 的 vertical gravity 丢掉，文字被压到栏底并裁切；这里放一个自己的
+         TextView，用 center_vertical 与右侧图标强制同一行。 -->
     <com.hjq.bar.TitleBar
         android:id="@+id/title_bar"
         android:layout_width="match_parent"
         android:layout_height="45dp"
         android:background="@android:color/transparent"
-        app:title="订阅管理"
-        app:titleGravity="start"
-        app:titleHorizontalPadding="16dp"
-        app:childVerticalPadding="0dp"
         app:leftIcon="@null"
         app:rightIcon="@drawable/ic_add_24"
         >
+
+        <TextView
+            android:id="@+id/tv_page_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="start|center_vertical"
+            android:layout_marginStart="16dp"
+            android:layout_marginLeft="16dp"
+            android:gravity="center_vertical"
+            android:singleLine="true"
+            android:text="订阅管理"
+            android:textColor="?android:attr/textColorPrimary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
 
         <ImageView
             android:id="@+id/iv_use_tip"
