@@ -22,6 +22,8 @@ public class RefreshEvent {
     public static final int TYPE_FILTER_CHANGE = 13;
     public static final int TYPE_BATTERY_CHANGE = 14;
     public static final int TYPE_REFRESH_NOTIFY = 15;
+    /** 源级 jar 在后台下载完成并注册好类加载器 -> 首页可以重试当前分栏 */
+    public static final int TYPE_JAR_READY = 16;
 
     public int type;
     public Object obj;

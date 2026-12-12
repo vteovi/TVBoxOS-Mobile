@@ -2,20 +2,19 @@ package com.github.catvod.crawler;
 
 import android.content.Context;
 import android.os.Build;
+import android.util.Log;
 
 import com.github.tvbox.osc.base.App;
+import com.github.tvbox.osc.util.JarDownloader;
 import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.MD5;
-import com.lzy.okgo.OkGo;
 
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -32,17 +31,17 @@ import java.util.zip.ZipFile;
 import dalvik.system.BaseDexClassLoader;
 import dalvik.system.DexClassLoader;
 import dalvik.system.InMemoryDexClassLoader;
-import okhttp3.Response;
 
 public class JarLoader {
     private ConcurrentHashMap<String, BaseDexClassLoader> classLoaders = new ConcurrentHashMap<>();
     /** 已确认不含 com.github.catvod.spider.Init 的 jar（按绝对路径），避免后续重复白等 */
     private final ConcurrentHashMap<String, Boolean> noInitJars = new ConcurrentHashMap<>();
-    /** 最近一次失败提示去重 */
-    private static String lastToastMsg = "";
-    private static long lastToastTime = 0;
     private ConcurrentHashMap<String, Method> proxyMethods = new ConcurrentHashMap<>();
     private ConcurrentHashMap<String, Spider> spiders = new ConcurrentHashMap<>();
+    /** 源级 jar 首次取数据时最多等多久（首页分栏等待上限 25 秒，别把预算吃光） */
+    private static final long JAR_SYNC_WAIT_MS = 12_000L;
+    /** 已经在等后台下载的 jar（按 jarKey），避免同一个源反复挂回调 */
+    private final java.util.Set<String> watchingJars = java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private volatile String recentJarKey = "";
     /** 类加载器整表替换的锁：加载可以并发触发，但真正替换必须串行 */
     private final Object loadLock = new Object();
@@ -208,8 +207,11 @@ public class JarLoader {
 
             }
         } catch (Throwable th) {
-            LOG.e("JarLoader", "jar 类加载器创建失败: " + jar + " -> " + th);
-            toastIfDebug("jar 类加载器创建失败: " + th);
+            JarFailReporter.report("Java 源加载失败：jar 解析/dex 加载出错",
+                    "jar=" + jar
+                            + "\nkey=" + key
+                            + "\n异常=" + th
+                            + "\n栈=" + Log.getStackTraceString(th));
         }
         return success;
     }
@@ -379,56 +381,74 @@ public class JarLoader {
     private BaseDexClassLoader loadJarInternal(String jar, String md5, String key) {
         if (classLoaders.contains(key))
             return classLoaders.get(key);
-        File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + key + ".jar");
+        File cache = JarDownloader.cacheFile(jar);
         if (!cache.exists()) {
-            // ApiConfig.loadJar 把 jar 落在 csp_<md5>.jar，这里原本只认 <md5>.jar，
-            // 同一个 jar 会被再下载一遍。能对上就直接复用，省掉一次几 MB 的下载
-            File prefixed = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + key + ".jar");
-            if (prefixed.exists() && (md5.isEmpty() || MD5.getFileMd5(prefixed).equalsIgnoreCase(md5))) {
-                cache = prefixed;
+            // 老版本把源级 jar 落在 files/<jarKey>.jar；升级后仍能复用，省一次几 MB 的下载
+            File legacy = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + key + ".jar");
+            if (legacy.exists() && legacy.length() > 0
+                    && (md5.isEmpty() || md5.equalsIgnoreCase(MD5.getFileMd5(legacy)))) {
+                cache = legacy;
             }
         }
-        if (!md5.isEmpty()) {
-            if (cache.exists() && MD5.getFileMd5(cache).equalsIgnoreCase(md5)) {
-                loadClassLoader(cache.getAbsolutePath(), key);
-                return classLoaders.get(key);
-            }
-        }
-        try {
-            Response response = OkGo.<File>get(jar).execute();
-            InputStream is = response.body().byteStream();
-            // 同样先写临时文件再替换：这条路径是同步下载（源自带 jar 时才走），
-            // 中途失败不能把上一份能用的 jar 弄坏
-            File tmp = new File(cache.getAbsolutePath() + ".tmp");
-            if (tmp.exists()) tmp.delete();
-            OutputStream os = new FileOutputStream(tmp);
-            try {
-                byte[] buffer = new byte[2048];
-                int length;
-                while ((length = is.read(buffer)) > 0) {
-                    os.write(buffer, 0, length);
-                }
-            } finally {
-                try {
-                    is.close();
-                    os.close();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
-            if (cache.exists()) cache.delete();
-            if (!tmp.renameTo(cache)) {
-                // 极少数情况下 rename 失败，退化成直接用临时文件加载
-                loadClassLoader(tmp.getAbsolutePath(), key);
-                return classLoaders.get(key);
-            }
+        boolean cached = cache.exists() && cache.length() > 0
+                && (md5.isEmpty() || md5.equalsIgnoreCase(MD5.getFileMd5(cache)));
+        if (cached) {
             loadClassLoader(cache.getAbsolutePath(), key);
             return classLoaders.get(key);
-        } catch (Throwable e) {
-            LOG.e("JarLoader", "jar 下载/落盘失败: " + jar + " -> " + e);
-            toastIfDebug("jar 下载失败: " + e);
         }
+
+        // 缓存没命中或与配置里的 md5 不一致。这里绝不能自己同步下大文件：
+        // 首页 getSort 只等 25 秒（future.get(25s)），超时会 cancel 当前线程，
+        // 正在跑的请求随即抛 InterruptedIOException —— 表现就是「jar 下载失败 / 源没数据」，
+        // 而几 MB 的 jar 在慢网/弱机型上很容易超过这个时间。
+        // 一律交给应用级下载器（断点续传、自动重试、切页面退后台都不中断），这里只短暂等一下；
+        // 等不到就先返回 null，让下载在后台继续，下完自己注册类加载器并通知页面重试。
+        File fetched = JarDownloader.fetchBlocking(jar, md5, JAR_SYNC_WAIT_MS);
+        if (fetched != null) {
+            loadClassLoader(fetched.getAbsolutePath(), key);
+            return classLoaders.get(key);
+        }
+        watchJarDownload(jar, md5, key);
         return null;
+    }
+
+    /**
+     * 挂一个一次性回调：后台把 jar 下完 -> 注册类加载器 -> 通知首页重试当前源。
+     *
+     * <p>下载器本身对同一地址的并发请求会合流，所以这里重复挂也不会多下一个文件。</p>
+     */
+    private void watchJarDownload(final String jar, final String md5, final String key) {
+        if (jar == null || jar.isEmpty() || !watchingJars.add(key)) return;
+        JarDownloader.get().download(jar, md5, false, new JarDownloader.Callback() {
+            @Override
+            public void onProgress(long downloaded, long total) {
+            }
+
+            @Override
+            public void onDone(boolean ok, File file, String message) {
+                watchingJars.remove(key);
+                if (!ok || file == null || !file.exists() || file.length() <= 0) {
+                    JarFailReporter.report("Java 源加载失败：jar 下载失败",
+                            "jar=" + jar + "\n原因=" + message);
+                    return;
+                }
+                // 切源了就别把旧 jar 的类加载器又塞回去
+                if (!key.equals(recentJarKey)) return;
+                loadClassLoader(file.getAbsolutePath(), key);
+                if (!classLoaders.contains(key)) return;
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            org.greenrobot.eventbus.EventBus.getDefault().post(
+                                    new com.github.tvbox.osc.event.RefreshEvent(
+                                            com.github.tvbox.osc.event.RefreshEvent.TYPE_JAR_READY));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+        });
     }
 
     public Spider getSpider(String key, String cls, String ext, String jar) {
@@ -454,8 +474,17 @@ public class JarLoader {
             classLoader = loadJarInternal(jarUrl, jarMd5, jarKey);
         }
         if (classLoader == null) {
-            LOG.e("JarLoader", "源类加载器为空(jar 没下载成功/没注册): api=" + cls + " jar=" + jar);
-            toastIfDebug("jar 加载失败: " + jar);
+            // 两种情况必须分开报，否则用户只看到「jar 加载失败」却分不清是哪个 jar：
+            // ① jar 字段为空 -> 用的是订阅主 jar（csp.jar），它没加载成功，通常在下载环节就挂了；
+            // ② jar 字段有值 -> 这是该源自带的 jar，loadJarInternal 下载或 dex 加载失败。
+            if (jar.isEmpty()) {
+                JarFailReporter.report("Java 源加载失败：订阅主 jar（csp.jar）未加载成功",
+                        "api=" + cls + "（该源 jar 字段为空，用订阅里配置的 csp.jar）"
+                                + "\nclassLoaders 现有 key=" + classLoaders.keySet());
+            } else {
+                JarFailReporter.report("Java 源加载失败：源自带 jar 未加载成功",
+                        "api=" + cls + "\njar=" + jar + "\njarKey=" + jarKey);
+            }
             return new SpiderNull();
         }
         try {
@@ -470,8 +499,11 @@ public class JarLoader {
         } catch (Throwable th) {
             // 静默返回 SpiderNull 时界面只表现为「源没数据」，看不出是缺类还是缺方法。
             // 常见两种：NoClassDefFoundError（宿主少类）/ NoSuchMethodError（宿主少方法或 jar 与宿主版本不匹配）
-            LOG.e("JarLoader", "源实例化失败: com.github.catvod.spider." + clsKey + " -> " + th);
-            toastIfDebug("源实例化失败: " + th);
+            JarFailReporter.report("Java 源加载失败：爬虫类实例化/init 出错",
+                    "类=com.github.catvod.spider." + clsKey
+                            + "\njar=" + jar
+                            + "\n异常=" + th
+                            + "\n栈=" + Log.getStackTraceString(th));
         }
         return new SpiderNull();
     }
@@ -534,28 +566,4 @@ public class JarLoader {
         return null;
     }
 
-    /**
-     * 把 jar 加载/实例化失败的原因直接 toast 出来。
-     *
-     * <p>这类错误原来只在 logcat 里，用户侧只能看到「源没数据」，连是缺类还是缺方法都看不出来。
-     * 同一个原因 30 秒内只弹一次，避免切源/搜索并发时刷屏。</p>
-     */
-    private static void toastIfDebug(String msg) {
-        try {
-            long now = System.currentTimeMillis();
-            synchronized (JarLoader.class) {
-                if (msg.equals(lastToastMsg) && now - lastToastTime < 30000) return;
-                lastToastMsg = msg;
-                lastToastTime = now;
-            }
-            final String text = msg.length() > 200 ? msg.substring(0, 200) + "..." : msg;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                try {
-                    android.widget.Toast.makeText(App.getInstance(), text, android.widget.Toast.LENGTH_LONG).show();
-                } catch (Throwable ignored) {
-                }
-            });
-        } catch (Throwable ignored) {
-        }
-    }
 }

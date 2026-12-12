@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -250,6 +251,39 @@ public final class JarDownloader {
         return true;
     }
 
+    /**
+     * 同步版下载：给 {@code JarLoader.getSpider} 的兜底路径用（源自带 jar、订阅里没提前下好）。
+     *
+     * <p>复用应用级下载器，因此同样具备续传 / 自动重试 / 放宽超时 / md5 校验；这里只是阻塞等结果，
+     * 最长等 {@code timeoutMs}。等不到会返回 null，但<b>下载仍在后台继续</b>，调用方可以再挂一个
+     * 回调拿最终结果。</p>
+     *
+     * <p>主线程直接返回 null：回调是 post 到主线程的，在主线程 await 会自己把自己锁死。</p>
+     */
+    public static File fetchBlocking(String url, String expectedMd5, long timeoutMs) {
+        if (TextUtils.isEmpty(url)) return null;
+        if (Looper.myLooper() == Looper.getMainLooper()) return null;
+        final File[] out = new File[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        get().download(url, expectedMd5, false, new Callback() {
+            @Override
+            public void onProgress(long downloaded, long total) {
+            }
+
+            @Override
+            public void onDone(boolean ok, File file, String message) {
+                if (ok && file != null && file.exists() && file.length() > 0) out[0] = file;
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            // 首页 25 秒上限触发 cancel 时线程会被中断，这里必须原样返回 null 而不是抛出去
+            Thread.currentThread().interrupt();
+        }
+        return out[0];
+    }
     /** 本地缓存文件路径（与 ApiConfig 里完全一致，改一处要改两处） */
     public static File cacheFile(String jarUrl) {
         return new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");

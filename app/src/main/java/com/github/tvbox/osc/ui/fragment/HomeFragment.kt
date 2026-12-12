@@ -20,6 +20,7 @@ import com.github.tvbox.osc.api.ApiConfig
 import com.github.tvbox.osc.api.ApiConfig.LoadConfigCallback
 import com.github.tvbox.osc.base.App
 import com.github.tvbox.osc.base.BaseLazyFragment
+import com.github.tvbox.osc.event.RefreshEvent
 import com.github.tvbox.osc.base.BaseVbFragment
 import com.github.tvbox.osc.bean.AbsSortXml
 import com.github.tvbox.osc.bean.MovieSort.SortData
@@ -656,6 +657,10 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         super.onPause()
         // 只退订进度显示，下载任务本身是应用级的，不会因为离开首页停掉
         JarDownloader.get().removeListener(jarProgressListener)
+        try {
+            org.greenrobot.eventbus.EventBus.getDefault().unregister(this)
+        } catch (ignore: Throwable) {
+        }
         // 只取消"超时/重试/自愈"这类定时任务，不清空整个消息队列：
         // initData 是 postDelayed(50ms) 接着跑下一步的，清空队列会把它一起丢掉；
         // 一旦此刻配置回调已经回来过（尤其缓存命中那次），首页就再没人重新初始化 ——
@@ -669,6 +674,13 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         super.onResume()
         // 回到首页就订阅下载进度：如果上次离开时爬虫还在下，这里能接着看到进度
         JarDownloader.get().addListener(jarProgressListener)
+        // 源级 jar 在后台下完后会发 TYPE_JAR_READY，这里注册好才能自动重试
+        try {
+            if (!org.greenrobot.eventbus.EventBus.getDefault().isRegistered(this)) {
+                org.greenrobot.eventbus.EventBus.getDefault().register(this)
+            }
+        } catch (ignore: Throwable) {
+        }
         // 在别的页面停留期间不该消耗这次的等待预算，回来重新计时
         jarWaitStart = 0L
         // 设置页可能刚改过「显示视图切换按钮」，回到首页时同步一下
@@ -684,6 +696,19 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
         }
     }
 
+    /**
+     * 源级 jar 终于下完并且类加载器注册好了：重新取一次当前源的分栏数据。
+     *
+     * <p>之前这种源第一次点进去时 jar 还没下完，只能拿到空的 SpiderNull；
+     * 现在下载在后台继续，下完主动刷新，不用用户退出重进。</p>
+     */
+    @org.greenrobot.eventbus.Subscribe(threadMode = org.greenrobot.eventbus.ThreadMode.MAIN)
+    fun onJarReady(event: RefreshEvent?) {
+        if (event == null || event.type != RefreshEvent.TYPE_JAR_READY) return
+        if (!isAdded || view == null) return
+        val home = ApiConfig.get().homeSourceBean ?: return
+        mHandler.post { sourceViewModel?.getSort(home.key) }
+    }
     /** 按设置显示/隐藏搜索框右侧的视图切换按钮，并同步当前样式的图标 */
     private fun updateViewSwitch() {
         val visible = Hawk.get(HawkConfig.SHOW_VIEW_SWITCH, false)
