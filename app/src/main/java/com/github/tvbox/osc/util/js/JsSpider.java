@@ -227,13 +227,16 @@ public class JsSpider extends Spider {
             }
         });
 
+        // 和 fongmi 一致：先跑 net.js（里面是 `let req = ...` 的全局词法声明），
+        // 再绑定 Java 侧全局函数。反过来做时 net.js 的 let 会和已存在的
+        // globalThis.req 属性打架（部分 quickjs 版本会直接报重复声明）。
+        ctx.getGlobalObject().getContext().evaluate(FileUtils.loadModule("net.js"));
+
         ctx.getGlobalObject().bind(new Global(executor));
 
         JSObject local = ctx.createJSObject();
         ctx.getGlobalObject().set("local", local);
         local.bind(new local());
-
-        ctx.getGlobalObject().getContext().evaluate(FileUtils.loadModule("net.js"));
     }
 
     private void createDex() {
@@ -297,13 +300,24 @@ public class JsSpider extends Spider {
         }
     }
 
+    /**
+     * js 源的 proxy 返回 [code, contentType, body] 或 [code, contentType, body, headers, isBase64]。
+     * 老实现只认前 3 位、也不管 isBase64，源返回 dataURL/base64 流时播出来是乱码或直接 500。
+     */
     private Object[] proxy1(Map<String, String> params) {
         JSObject object = new JSUtils<String>().toObj(ctx, params);
         JSONArray array = ((JSArray) jsObject.getJSFunction("proxy").call(object)).toJsonArray();
-        Object[] result = new Object[3];
-        result[0] = array.opt(0);
-        result[1] = array.opt(1);
-        result[2] = getStream(array.opt(2));
+        boolean base64 = array.length() > 4 && array.optInt(4) == 1;
+        Object[] result = new Object[4];
+        result[0] = array.optInt(0);
+        result[1] = array.optString(1);
+        result[2] = getStream(array.opt(2), base64);
+        if (array.length() > 3) {
+            try {
+                result[3] = com.github.catvod.utils.Json.toMap(array.optString(3));
+            } catch (Throwable ignored) {
+            }
+        }
         return result;
     }
 
@@ -315,16 +329,10 @@ public class JsSpider extends Spider {
         Object object = submit(() -> ctx.parse(header)).get();
         String json = (String) call("proxy", array, object);
         Res res = Res.objectFrom(json);
-        String contentType = res.getContentType();
-        if (TextUtils.isEmpty(contentType)) contentType = "application/octet-stream";
         Object[] result = new Object[3];
-        result[0] = 200;
-        result[1] = contentType;
-        if (res.getBuffer() == 2) {
-            result[2] = new ByteArrayInputStream(Base64.decode(res.getContent(), Base64.DEFAULT));
-        } else {
-            result[2] = new ByteArrayInputStream(res.getContent().getBytes());
-        }
+        result[0] = res.getCode();
+        result[1] = res.getContentType();
+        result[2] = res.getStream();
         return result;
     }
 
@@ -342,14 +350,18 @@ public class JsSpider extends Spider {
         return result;
     }*/
 
-    private ByteArrayInputStream getStream(Object o) {
+    private ByteArrayInputStream getStream(Object o, boolean base64) {
         if (o instanceof JSONArray) {
             JSONArray a = (JSONArray) o;
             byte[] bytes = new byte[a.length()];
             for (int i = 0; i < a.length(); i++) bytes[i] = (byte) a.optInt(i);
             return new ByteArrayInputStream(bytes);
-        } else {
-            return new ByteArrayInputStream(o.toString().getBytes());
         }
+        String content = o == null ? "" : o.toString();
+        if (base64) {
+            if (content.contains("base64,")) content = content.split("base64,")[1];
+            return new ByteArrayInputStream(com.github.catvod.utils.Util.decode(content));
+        }
+        return new ByteArrayInputStream(content.getBytes());
     }
 }

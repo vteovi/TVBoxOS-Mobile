@@ -78,6 +78,41 @@ public class Global {
         return new JSUtils<String>().toArray(runtime, HtmlParser.parseDomForList(html, p1, list_text, list_url, add_url));
     }
 
+    /** fongmi / catvod 新版把 pdfla 改名为 pdfl，老源仍在用 pdfla，两个都留 */
+    @Keep
+    @Function
+    public JSArray pdfl(String html, String rule, String texts, String urls, String urlKey) {
+        return pdfla(html, rule, texts, urls, urlKey);
+    }
+
+    /** fongmi 的 md5X：js 源里常用来算签到/接口签名 */
+    @Keep
+    @Function
+    public String md5X(String text) {
+        try {
+            return com.github.tvbox.osc.util.MD5.encode(text);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** fongmi 的 gbkDecode：把 buffer(字节数组) 按 GB2312 解码成字符串 */
+    @Keep
+    @Function
+    public String gbkDecode(JSArray buffer) {
+        try {
+            int len = buffer.length();
+            byte[] bytes = new byte[len];
+            for (int i = 0; i < len; i++) {
+                Object v = buffer.get(i);
+                bytes[i] = (byte) (v instanceof Number ? ((Number) v).intValue() : Integer.parseInt(String.valueOf(v)));
+            }
+            return new String(bytes, "GB2312");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     @Keep
     @Function
     public String s2t(String text) {
@@ -270,9 +305,16 @@ public class Global {
         }
     }
 
-    private JSObject req(String url, JSObject options) {
+    /**
+     * 同步请求。fongmi 的 js 源大量直接调 req(url[, options])（不经过 net.js 的 http 包装），
+     * 之前这个方法只有 private，全局作用域里根本没有 req，源一调就 ReferenceError。
+     */
+    @Keep
+    @Function
+    public JSObject req(String url, JSObject options) {
         try {
-            Req req = Req.objectFrom(options.toJsonObject().toString());
+            String json = options == null ? "{}" : options.toJsonObject().toString();
+            Req req = Req.objectFrom(json);
             Response res = Connect.to(url, req).execute();
             return Connect.success(runtime, req, res);
         } catch (Exception e) {
