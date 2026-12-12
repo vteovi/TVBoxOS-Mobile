@@ -1,6 +1,8 @@
 package com.github.catvod.utils;
 
+import android.content.Context;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.provider.Settings;
 import android.text.TextUtils;
@@ -12,15 +14,28 @@ import com.google.common.net.HttpHeaders;
 import java.io.File;
 import java.io.FileInputStream;
 import java.math.BigInteger;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
+import java.util.Enumeration;
 import java.util.Formatter;
 
 public class Util {
 
     public static final String[] UNITS = new String[]{"bytes", "KB", "MB", "GB", "TB"};
+
+    /** 与 catvod / fongmi 统一：jar 爬虫里会直接引用 Util.CHROME */
+    public static final String CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36";
+    public static final int URL_SAFE = Base64.DEFAULT | Base64.URL_SAFE | Base64.NO_WRAP;
 
     public static String getDeviceId() {
         return Settings.Secure.getString(Init.context().getContentResolver(), Settings.Secure.ANDROID_ID);
@@ -38,6 +53,71 @@ public class Util {
 
     public static String base64(byte[] bytes) {
         return Base64.encodeToString(bytes, Base64.DEFAULT | Base64.NO_WRAP);
+    }
+
+    public static String base64(String ext, int flags) {
+        return base64(ext.getBytes(), flags);
+    }
+
+    public static String base64(byte[] bytes, int flags) {
+        return Base64.encodeToString(bytes, flags);
+    }
+
+    public static byte[] decode(String ext) {
+        return decode(ext, Base64.DEFAULT | Base64.NO_WRAP);
+    }
+
+    public static byte[] decode(String ext, int flags) {
+        try {
+            return Base64.decode(ext, flags);
+        } catch (Exception e) {
+            return new byte[0];
+        }
+    }
+
+    public static byte[] hex2byte(String s) {
+        byte[] bytes = new byte[s.length() / 2];
+        for (int i = 0; i < bytes.length; i++) bytes[i] = Integer.valueOf(s.substring(i * 2, i * 2 + 2), 16).byteValue();
+        return bytes;
+    }
+
+    /**
+     * 识别编码后转 UTF-8。原实现依赖 juniversalchardet，这里改成
+     * 「严格按 UTF-8 解码，失败则按 GB18030」，省一个依赖，效果基本等价。
+     */
+    public static byte[] utf8(byte[] bytes) {
+        try {
+            CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT);
+            return decoder.decode(ByteBuffer.wrap(bytes)).toString().getBytes(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            try {
+                return new String(bytes, "GB18030").getBytes(StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                return bytes;
+            }
+        }
+    }
+
+    public static String getIp() {
+        try {
+            WifiManager manager = (WifiManager) Init.context().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            int address = manager.getConnectionInfo().getIpAddress();
+            if (address != 0) return android.text.format.Formatter.formatIpAddress(address);
+            return getHostAddress();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String getHostAddress() throws SocketException {
+        for (Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces(); en.hasMoreElements(); ) {
+            NetworkInterface interfaces = en.nextElement();
+            for (Enumeration<InetAddress> addresses = interfaces.getInetAddresses(); addresses.hasMoreElements(); ) {
+                InetAddress inetAddress = addresses.nextElement();
+                if (!inetAddress.isLoopbackAddress() && inetAddress instanceof Inet4Address) return inetAddress.getHostAddress();
+            }
+        }
+        return "";
     }
 
     public static String substring(String text) {
@@ -74,6 +154,10 @@ public class Util {
 
     public static String basic(Uri uri) {
         return "Basic " + base64(uri.getUserInfo());
+    }
+
+    public static String basic(String userInfo) {
+        return "Basic " + base64(userInfo, Base64.NO_WRAP);
     }
 
     public static String md5(String src) {

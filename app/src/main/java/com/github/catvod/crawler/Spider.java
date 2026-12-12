@@ -89,4 +89,12 @@ public abstract class Spider {
     public static Dns safeDns() {
         return OkGoHelper.dnsOverHttps;
     }
+
+    /**
+     * 与 catvod 原版一致：jar 爬虫里会写 Spider.client() 复用宿主的 okhttp 实例，
+     * 缺这个方法时运行期 NoSuchMethodError。
+     */
+    public static okhttp3.OkHttpClient client() {
+        return com.github.catvod.net.OkHttp.client();
+    }
 }

@@ -87,6 +87,14 @@ public class OkHttp {
         }
     }
 
+    public static String string(String url, Map<String, String> headers) {
+        try {
+            return newCall(url, Headers.of(headers)).execute().body().string();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     public static Call newCall(String url) {
         Uri uri = Uri.parse(url);
         if (uri.getUserInfo() != null) return newCall(url, Headers.of(HttpHeaders.AUTHORIZATION, Util.basic(uri)));
@@ -130,7 +138,14 @@ public class OkHttp {
     }
 
     private static OkHttpClient.Builder getBuilder() {
-        OkHttpClient.Builder builder = new OkHttpClient.Builder().addInterceptor(new OkhttpInterceptor()).connectTimeout(TIMEOUT, TimeUnit.MILLISECONDS).readTimeout(TIMEOUT, TimeUnit.MILLISECONDS).writeTimeout(TIMEOUT, TimeUnit.MILLISECONDS).dns(dns()).hostnameVerifier(SSLCompat.VERIFIER).sslSocketFactory(new SSLCompat(), SSLCompat.TM);
+        // 与 catvod 对齐：带上 WebView 的 CookieManager 作为 cookieJar，
+        // 这样需要登录态的 jar 源在 WebView 里登过之后，爬虫请求也能带上 cookie。
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .cookieJar(OkCookieJar.get())
+                .addInterceptor(new OkhttpInterceptor())
+                .addInterceptor(new com.github.catvod.net.interceptor.RequestInterceptor())
+                .connectTimeout(TIMEOUT, TimeUnit.MILLISECONDS).readTimeout(TIMEOUT, TimeUnit.MILLISECONDS).writeTimeout(TIMEOUT, TimeUnit.MILLISECONDS)
+                .dns(dns()).hostnameVerifier(SSLCompat.VERIFIER).sslSocketFactory(new SSLCompat(), SSLCompat.TM);
         builder.proxySelector(selector());
         return builder;
     }

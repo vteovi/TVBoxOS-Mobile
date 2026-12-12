@@ -57,6 +57,19 @@ public class Path {
         return root().getAbsolutePath();
     }
 
+    /** catvod 原版有，jar 里偶尔会用来放缓存文件 */
+    public static File tv() {
+        return check(new File(root() + File.separator + "TV"));
+    }
+
+    public static File epg() {
+        return check(new File(cache() + File.separator + "epg"));
+    }
+
+    public static File epg(String name) {
+        return new File(epg(), name);
+    }
+
     public static File so() {
         return check(new File(files() + File.separator + "so"));
     }
@@ -166,13 +179,41 @@ public class Path {
 
     public static File write(File file, byte[] data) {
         try {
-            FileOutputStream fos = new FileOutputStream(file);
+            FileOutputStream fos = new FileOutputStream(create(file));
             fos.write(data);
             fos.flush();
             fos.close();
             chmod(file);
             return file;
         } catch (Exception ignored) {
+            return file;
+        }
+    }
+
+    public static byte[] readToByte(File file) {
+        try {
+            FileInputStream is = new FileInputStream(file);
+            byte[] data = new byte[is.available()];
+            is.read(data);
+            is.close();
+            return data;
+        } catch (IOException e) {
+            return new byte[0];
+        }
+    }
+
+    /** 按识别到的编码转成 UTF-8 再写回（catvod 原版用 juniversalchardet，这里用 UTF-8/GB18030 兜底） */
+    public static File utf8(File file) {
+        return write(file, Util.utf8(readToByte(file)));
+    }
+
+    public static File create(File file) {
+        try {
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            if (!file.exists()) file.createNewFile();
+            return file;
+        } catch (Exception e) {
             return file;
         }
     }
