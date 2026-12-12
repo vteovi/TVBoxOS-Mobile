@@ -24,20 +24,21 @@
         tools:text="Text"
         android:textSize="16sp"/>
 
-    <!-- 数据源类型角标（JS / Python / Java 爬虫、XML / JSON 采集站）。默认 GONE，其它弹窗不受影响 -->
+    <!-- 数据源类型角标（JS / Python / Java 爬虫、XML / JSON 采集站）。默认 GONE，其它弹窗不受影响。
+         尽量窄：字号 9sp、内边距 4dp，避免挤占数据源名称导致名称被折叠/截断 -->
     <TextView
         android:id="@+id/tvBadge"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center_vertical"
-        android:layout_marginStart="8dp"
-        android:paddingStart="6dp"
-        android:paddingEnd="6dp"
-        android:paddingTop="2dp"
-        android:paddingBottom="2dp"
+        android:layout_marginStart="4dp"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
+        android:paddingTop="1dp"
+        android:paddingBottom="1dp"
         android:visibility="gone"
         android:textColor="@android:color/white"
-        android:textSize="11sp"
+        android:textSize="9sp"
         tools:text="Python"
         tools:visibility="visible"/>
 

@@ -22,17 +22,17 @@ public final class SourceTypeUtil {
             case KIND_JS:
                 return "JS";
             case KIND_PY:
-                return "Python";
+                return "Py";
             case KIND_JAR:
                 return "Java";
             case KIND_SPIDER:
                 return "爬虫";
             case KIND_XML:
-                return "XML采集";
+                return "XML";
             case KIND_JSON:
-                return "JSON采集";
+                return "JSON";
             default:
-                return "采集站";
+                return "采集";
         }
     }
 
