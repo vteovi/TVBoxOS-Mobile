@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Build;
 
 import com.github.tvbox.osc.base.App;
+import com.github.tvbox.osc.util.LOG;
 import com.github.tvbox.osc.util.MD5;
 import com.lzy.okgo.OkGo;
 
@@ -35,6 +36,11 @@ import okhttp3.Response;
 
 public class JarLoader {
     private ConcurrentHashMap<String, BaseDexClassLoader> classLoaders = new ConcurrentHashMap<>();
+    /** 已确认不含 com.github.catvod.spider.Init 的 jar（按绝对路径），避免后续重复白等 */
+    private final ConcurrentHashMap<String, Boolean> noInitJars = new ConcurrentHashMap<>();
+    /** 最近一次失败提示去重 */
+    private static String lastToastMsg = "";
+    private static long lastToastTime = 0;
     private ConcurrentHashMap<String, Method> proxyMethods = new ConcurrentHashMap<>();
     private ConcurrentHashMap<String, Spider> spiders = new ConcurrentHashMap<>();
     private volatile String recentJarKey = "";
@@ -148,44 +154,50 @@ public class JarLoader {
             // 类加载器不注册 -> 所有源取不到 -> 首页只剩"主页"并弹"更新订阅失败"。
             Class classInit = null;
             // make force wait here, some device async dex load
-            int count = 0;
-            do {
-                try {
-                    classInit = classLoader.loadClass("com.github.catvod.spider.Init");
-                } catch (Throwable th) {
-                    th.printStackTrace();
-                }
-                if (classInit == null) {
+            // 但「没有 Init 类」的 jar 没必要等满 10 秒：源级 jar 常常只有自己的 spider 类，
+            // 每个源白等 10 秒会让首页/搜索整体卡死。已确认没有 Init 的 jar 记下来，后续直接跳过。
+            if (!noInitJars.containsKey(jar)) {
+                int count = 0;
+                do {
                     try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException ignored) {
+                        classInit = classLoader.loadClass("com.github.catvod.spider.Init");
+                    } catch (Throwable th) {
+                        // 找不到 Init 是正常情况，不打印堆栈（否则日志刷屏）
+                        classInit = null;
                     }
-                }
-                count++;
-            } while (classInit == null && count < 50);
+                    if (classInit == null) {
+                        try {
+                            Thread.sleep(200);
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                    count++;
+                } while (classInit == null && count < 10);
+                if (classInit == null) noInitJars.put(jar, Boolean.TRUE);
+            }
 
             if (classInit == null) {
-                // dex 真的加载不出来, 此时才判定订阅失败。
-                // 注意等待窗口: 原本只等 5 x 200ms = 1 秒, 老机型上几 MB 的 jar
-                // 走 dex2oat/verify 经常要好几秒, 1 秒内拿不到 Init 类就被判死,
-                // 整份订阅直接不可用(首页只剩"主页"一个标签)。这里放宽到 10 秒。
-                return false;
+                // 原实现到这里直接 return false，classLoader 不注册 -> 该 jar 的所有源都拿不到实例，
+                // 界面上就是「源有名字、点进去没数据」。但很多源级 jar 本来就没有
+                // com.github.catvod.spider.Init（只有自己的 spider 类），fongmi 那边也是
+                // 加载不到 Init 就只打日志、照样把 DexClassLoader 存下来用。
+                // 真正的损坏（dex 打不开）在 createClassLoader 那步就已经抛异常了，这里不再重复判死。
+                LOG.e("JarLoader", "jar 内没有 com.github.catvod.spider.Init: " + jar + "（仍按可用处理）");
+            } else {
+                // 第二步: 调用 Init.init()。失败只代表依赖它的个别源不可用, 不影响整份订阅。
+                try {
+                    Method method = classInit.getMethod("init", Context.class);
+                    method.invoke(null, App.getInstance());
+                } catch (Throwable th) {
+                    LOG.e("JarLoader", "jar Init.init() 失败(仅影响依赖它的源): " + th);
+                }
+                // Init 里可能重新初始化了 Proxy, 再写一次端口(幂等)
+                bindProxyPort(classLoader);
             }
 
             success = true;
             classLoaders.put(key, classLoader);
-            System.out.println("自定义爬虫代码加载成功!");
-
-            // 第二步: 调用 Init.init()。失败只代表依赖它的个别源不可用, 不影响整份订阅。
-            try {
-                Method method = classInit.getMethod("init", Context.class);
-                method.invoke(null, App.getInstance());
-            } catch (Throwable th) {
-                System.out.println("自定义爬虫 Init 初始化失败(仅影响依赖它的源, 订阅仍可用): " + th);
-                th.printStackTrace();
-            }
-            // Init 里可能重新初始化了 Proxy, 再写一次端口(幂等)
-            bindProxyPort(classLoader);
+            LOG.i("JarLoader", "自定义爬虫代码加载成功: key=" + key + " jar=" + jar);
 
             // 第三步: Proxy 为可选能力, 没有也不影响其它源
             try {
@@ -196,7 +208,8 @@ public class JarLoader {
 
             }
         } catch (Throwable th) {
-            th.printStackTrace();
+            LOG.e("JarLoader", "jar 类加载器创建失败: " + jar + " -> " + th);
+            toastIfDebug("jar 类加载器创建失败: " + th);
         }
         return success;
     }
@@ -412,7 +425,8 @@ public class JarLoader {
             loadClassLoader(cache.getAbsolutePath(), key);
             return classLoaders.get(key);
         } catch (Throwable e) {
-            e.printStackTrace();
+            LOG.e("JarLoader", "jar 下载/落盘失败: " + jar + " -> " + e);
+            toastIfDebug("jar 下载失败: " + e);
         }
         return null;
     }
@@ -439,8 +453,11 @@ public class JarLoader {
         else {
             classLoader = loadJarInternal(jarUrl, jarMd5, jarKey);
         }
-        if (classLoader == null)
+        if (classLoader == null) {
+            LOG.e("JarLoader", "源类加载器为空(jar 没下载成功/没注册): api=" + cls + " jar=" + jar);
+            toastIfDebug("jar 加载失败: " + jar);
             return new SpiderNull();
+        }
         try {
             Spider sp = (Spider) classLoader.loadClass("com.github.catvod.spider." + clsKey).newInstance();
             sp.init(App.getInstance(), ext);
@@ -448,9 +465,13 @@ public class JarLoader {
 //                sp.homeContent(false); // 增加此行 应该可以解决部分写的有问题源的历史记录问题 但会增加这个源的首次加载时间 不需要可以已删掉
 //            }
             spiders.put(key, sp);
+            LOG.i("JarLoader", "源实例化成功: com.github.catvod.spider." + clsKey);
             return sp;
         } catch (Throwable th) {
-            th.printStackTrace();
+            // 静默返回 SpiderNull 时界面只表现为「源没数据」，看不出是缺类还是缺方法。
+            // 常见两种：NoClassDefFoundError（宿主少类）/ NoSuchMethodError（宿主少方法或 jar 与宿主版本不匹配）
+            LOG.e("JarLoader", "源实例化失败: com.github.catvod.spider." + clsKey + " -> " + th);
+            toastIfDebug("源实例化失败: " + th);
         }
         return new SpiderNull();
     }
@@ -511,5 +532,30 @@ public class JarLoader {
 
         }
         return null;
+    }
+
+    /**
+     * 把 jar 加载/实例化失败的原因直接 toast 出来。
+     *
+     * <p>这类错误原来只在 logcat 里，用户侧只能看到「源没数据」，连是缺类还是缺方法都看不出来。
+     * 同一个原因 30 秒内只弹一次，避免切源/搜索并发时刷屏。</p>
+     */
+    private static void toastIfDebug(String msg) {
+        try {
+            long now = System.currentTimeMillis();
+            synchronized (JarLoader.class) {
+                if (msg.equals(lastToastMsg) && now - lastToastTime < 30000) return;
+                lastToastMsg = msg;
+                lastToastTime = now;
+            }
+            final String text = msg.length() > 200 ? msg.substring(0, 200) + "..." : msg;
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                try {
+                    android.widget.Toast.makeText(App.getInstance(), text, android.widget.Toast.LENGTH_LONG).show();
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
     }
 }
