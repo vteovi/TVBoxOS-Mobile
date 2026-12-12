@@ -777,6 +777,15 @@ class HomeFragment : BaseVbFragment<FragmentHomeBinding>() {
                 override fun getDisplay(source: SourceBean?): String {
                     return if (source == null) "" else source.name
                 }
+
+                // 角标标明每个源的类型：JS / Python / Java 爬虫、XML / JSON 采集站
+                override fun getBadge(source: SourceBean?): String? {
+                    return com.github.tvbox.osc.util.SourceTypeUtil.label(source)
+                }
+
+                override fun getBadgeColor(source: SourceBean?): Int {
+                    return com.github.tvbox.osc.util.SourceTypeUtil.color(source)
+                }
             }, object : DiffUtil.ItemCallback<SourceBean>() {
                 override fun areItemsTheSame(oldItem: SourceBean, newItem: SourceBean): Boolean {
                     return oldItem === newItem

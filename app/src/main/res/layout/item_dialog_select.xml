@@ -9,8 +9,9 @@
 
     <com.google.android.material.checkbox.MaterialCheckBox
         android:id="@+id/tvName"
-        android:layout_width="match_parent"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
+        android:layout_weight="1"
         android:layout_gravity="center"
         android:clickable="false"
         android:focusable="false"
@@ -22,5 +23,22 @@
         android:text="@{name}"
         tools:text="Text"
         android:textSize="16sp"/>
-</LinearLayout>
 
+    <!-- 数据源类型角标（JS / Python / Java 爬虫、XML / JSON 采集站）。默认 GONE，其它弹窗不受影响 -->
+    <TextView
+        android:id="@+id/tvBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical"
+        android:layout_marginStart="8dp"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="2dp"
+        android:visibility="gone"
+        android:textColor="@android:color/white"
+        android:textSize="11sp"
+        tools:text="Python"
+        tools:visibility="visible"/>
+
+</LinearLayout>

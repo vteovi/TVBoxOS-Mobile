@@ -13,6 +13,7 @@ import androidx.recyclerview.widget.ListAdapter;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.blankj.utilcode.util.ColorUtils;
+import com.blankj.utilcode.util.ConvertUtils;
 import com.github.tvbox.osc.R;
 import com.google.android.material.checkbox.MaterialCheckBox;
 
@@ -34,6 +35,19 @@ public class SelectDialogAdapter<T> extends ListAdapter<T, SelectDialogAdapter.S
         void click(T value, int pos);
 
         String getDisplay(T val);
+
+        /**
+         * 可选项右侧的类型角标文字（如「JS爬虫」「采集站」）。返回 null / 空则不显示。
+         * 用 default 方法，其他使用本适配器的弹窗（设置、播放器选集等）无需实现。
+         */
+        default String getBadge(T val) {
+            return null;
+        }
+
+        /** 角标背景色（ARGB）；返回 0 时用默认主题色。 */
+        default int getBadgeColor(T val) {
+            return 0;
+        }
     }
 
 
@@ -86,6 +100,33 @@ public class SelectDialogAdapter<T> extends ListAdapter<T, SelectDialogAdapter.S
         MaterialCheckBox view = holder.itemView.findViewById(R.id.tvName);
         view.setChecked(position == select);
         view.setText(dialogInterface.getDisplay(value));
+        // 可选类型角标：只有调用方覆写了 getBadge 且有值时才显示，其它弹窗不受影响
+        android.widget.TextView badge = holder.itemView.findViewById(R.id.tvBadge);
+        if (badge != null) {
+            String badgeText;
+            try {
+                badgeText = dialogInterface.getBadge(value);
+            } catch (Throwable t) {
+                badgeText = null;
+            }
+            if (badgeText == null || badgeText.isEmpty()) {
+                badge.setVisibility(View.GONE);
+            } else {
+                badge.setVisibility(View.VISIBLE);
+                badge.setText(badgeText);
+                int color = 0;
+                try {
+                    color = dialogInterface.getBadgeColor(value);
+                } catch (Throwable ignored) {
+                }
+                if (color != 0) {
+                    android.graphics.drawable.GradientDrawable gd = new android.graphics.drawable.GradientDrawable();
+                    gd.setCornerRadius(ConvertUtils.dp2px(3));
+                    gd.setColor(color);
+                    badge.setBackground(gd);
+                }
+            }
+        }
         holder.itemView.setOnClickListener(v -> {
             if (position == select)
                 return;
