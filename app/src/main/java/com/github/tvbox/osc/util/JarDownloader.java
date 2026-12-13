@@ -83,11 +83,14 @@ public final class JarDownloader {
 
         final List<Callback> callbacks = new CopyOnWriteArrayList<>();
         long lastNotifyAt;
+        /** 实际尝试的地址序列：GitHub 原始地址在国内经常连不上，第一个是加速镜像 */
+        final List<String> candidates;
 
         Task(String url, File target, File part) {
             this.url = url;
             this.target = target;
             this.part = part;
+            this.candidates = candidatesOf(url);
         }
 
         /** 是否还在下载 */
@@ -284,6 +287,33 @@ public final class JarDownloader {
         }
         return out[0];
     }
+    /**
+     * 下载候选地址（按顺序试）。
+     *
+     * <p>GitHub 的 raw 域名在国内基本连不上或只有几十 KB/s，一个几百 KB 的 csp.jar
+     * 常常要几十秒——正好撞上首页分栏的等待上限。所以对 raw.githubusercontent.com
+     * 的地址先用加速镜像，失败再回落到原始地址。</p>
+     *
+     * <p>换源不会装错：只要配置里带了 md5，最终仍会按 md5 校验；没带 md5 时也会做
+     * jar/zip 文件头校验。</p>
+     */
+    static List<String> candidatesOf(String url) {
+        List<String> list = new ArrayList<>(2);
+        if (url == null || url.isEmpty()) return list;
+        String mirror = mirrorOf(url);
+        if (mirror != null && !mirror.equals(url)) list.add(mirror);
+        list.add(url);
+        return list;
+    }
+
+    /** 已知的、对国内可用的 GitHub 加速前缀；返回 null 表示无需加速 */
+    private static String mirrorOf(String url) {
+        if (url.startsWith("https://raw.githubusercontent.com/")
+                || url.startsWith("http://raw.githubusercontent.com/")) {
+            return "https://gh-proxy.com/" + url;
+        }
+        return null;
+    }
     /** 本地缓存文件路径（与 ApiConfig 里完全一致，改一处要改两处） */
     public static File cacheFile(String jarUrl) {
         return new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp_" + MD5.encode(jarUrl) + ".jar");
@@ -291,9 +321,17 @@ public final class JarDownloader {
 
     private void runTask(Task task, String expectedMd5) {
         String message = "";
+        String lastUrl = "";
         for (int attempt = 1; attempt <= MAX_ATTEMPT; attempt++) {
+            // 多地址轮换：每个 attempt 换一个候选地址，全试一遍都失败才算真失败
+            String url = task.candidates.get((attempt - 1) % task.candidates.size());
+            if (!lastUrl.isEmpty() && !lastUrl.equals(url)) {
+                // 换了源站（不同 CDN/镜像）：已有 .part 的续传偏移在新站未必对得上，重下更稳
+                delete(task.part);
+            }
+            lastUrl = url;
             try {
-                downloadOnce(task);
+                downloadOnce(task, url);
                 if (!looksLikeJar(task.part)) {
                     // 错误页/半截内容：不能拿来续传，删掉重下
                     delete(task.part);
@@ -326,7 +364,7 @@ public final class JarDownloader {
                 }
                 message = describe(th);
                 System.out.println("csp.jar 下载失败(" + attempt + "/" + MAX_ATTEMPT + "): "
-                        + task.url + " -> " + message);
+                        + url + " -> " + message);
                 if (attempt < MAX_ATTEMPT) {
                     try {
                         Thread.sleep(RETRY_DELAY_MS * attempt);
@@ -342,10 +380,10 @@ public final class JarDownloader {
     }
 
     /** 一次完整的下载尝试；已有 .part 就带 Range 续传 */
-    private void downloadOnce(Task task) throws IOException {
+    private void downloadOnce(Task task, String url) throws IOException {
         long base = task.part.exists() ? task.part.length() : 0L;
         Request.Builder builder = new Request.Builder()
-                .url(task.url)
+                .url(url)
                 .header("User-Agent", ApiConfig.apiUserAgent())
                 .header("Accept", "*/*");
         if (base > 0) builder.header("Range", "bytes=" + base + "-");

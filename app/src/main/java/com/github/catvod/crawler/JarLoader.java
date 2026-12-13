@@ -40,6 +40,9 @@ public class JarLoader {
     private ConcurrentHashMap<String, Spider> spiders = new ConcurrentHashMap<>();
     /** 源级 jar 首次取数据时最多等多久（首页分栏等待上限 25 秒，别把预算吃光） */
     private static final long JAR_SYNC_WAIT_MS = 12_000L;
+    /** 轻提示去重 */
+    private static String lastHint = "";
+    private static long lastHintAt = 0;
     /** 已经在等后台下载的 jar（按 jarKey），避免同一个源反复挂回调 */
     private final java.util.Set<String> watchingJars = java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private volatile String recentJarKey = "";
@@ -417,8 +420,31 @@ public class JarLoader {
      *
      * <p>下载器本身对同一地址的并发请求会合流，所以这里重复挂也不会多下一个文件。</p>
      */
+    /** 轻提示（不复制剪贴板、不当成错误），同一句 30 秒内只弹一次 */
+    private static void toast(final String msg) {
+        long now = System.currentTimeMillis();
+        synchronized (JarLoader.class) {
+            if (msg.equals(lastHint) && now - lastHintAt < 30000) return;
+            lastHint = msg;
+            lastHintAt = now;
+        }
+        try {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        com.blankj.utilcode.util.ToastUtils.showShort(msg);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
     private void watchJarDownload(final String jar, final String md5, final String key) {
         if (jar == null || jar.isEmpty() || !watchingJars.add(key)) return;
+        // 第一次点这个源时 jar 还没下完，先明确告诉用户在下载而不是"源坏了"
+        toast("该源的爬虫程序正在下载，完成后会自动加载…");
         JarDownloader.get().download(jar, md5, false, new JarDownloader.Callback() {
             @Override
             public void onProgress(long downloaded, long total) {
@@ -435,7 +461,12 @@ public class JarLoader {
                 // 切源了就别把旧 jar 的类加载器又塞回去
                 if (!key.equals(recentJarKey)) return;
                 loadClassLoader(file.getAbsolutePath(), key);
-                if (!classLoaders.contains(key)) return;
+                if (!classLoaders.contains(key)) {
+                    JarFailReporter.report("Java 源加载失败：jar 已下好但类加载器注册失败",
+                            "jar=" + jar + "\n缓存=" + file.getAbsolutePath()
+                                    + "\n大小=" + file.length());
+                    return;
+                }
                 new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
                     @Override
                     public void run() {
@@ -481,14 +512,20 @@ public class JarLoader {
                 JarFailReporter.report("Java 源加载失败：订阅主 jar（csp.jar）未加载成功",
                         "api=" + cls + "（该源 jar 字段为空，用订阅里配置的 csp.jar）"
                                 + "\nclassLoaders 现有 key=" + classLoaders.keySet());
-            } else {
+            } else if (!watchingJars.contains(jarKey)) {
+                // 不在下载队列里却拿不到类加载器：下载/校验/加载确实失败了，这时才报
                 JarFailReporter.report("Java 源加载失败：源自带 jar 未加载成功",
                         "api=" + cls + "\njar=" + jar + "\njarKey=" + jarKey);
             }
+            // 正在后台下载的走 watchJarDownload 的「正在下载」提示，不再重复报错误
             return new SpiderNull();
         }
         try {
             Spider sp = (Spider) classLoader.loadClass("com.github.catvod.spider." + clsKey).newInstance();
+            // 老版 csp.jar（2020-2021 那批）靠 initApi(SpiderApi) 拿宿主端口/地址，
+            // 不注入的话它拼出来的代理地址端口是空的，表现是"能搜到剧、点播放黑屏"。
+            // 新版 jar 没有这个方法，getMethod 找不到就跳过。
+            invokeInitApi(sp);
             sp.init(App.getInstance(), ext);
 //            if (!jar.isEmpty()) {
 //                sp.homeContent(false); // 增加此行 应该可以解决部分写的有问题源的历史记录问题 但会增加这个源的首次加载时间 不需要可以已删掉
@@ -508,6 +545,14 @@ public class JarLoader {
         return new SpiderNull();
     }
 
+    /** 把宿主能力注入老版 spider；jar 没有 initApi 时静默跳过 */
+    private static void invokeInitApi(Spider sp) {
+        try {
+            Method m = sp.getClass().getMethod("initApi", SpiderApi.class);
+            m.invoke(sp, new SpiderApi());
+        } catch (Throwable ignored) {
+        }
+    }
     public JSONObject jsonExt(String key, LinkedHashMap<String, String> jxs, String url) {
         try {
             BaseDexClassLoader classLoader = classLoaders.get("main");

@@ -27,6 +27,16 @@ public class Proxy {
     }
 
     public static String getUrl(boolean local) {
+        return getBase(local) + "/proxy";
+    }
+
+    /**
+     * 只有 {@code http://host:port}，不带 /proxy。
+     *
+     * <p>老版 csp.jar 通过 {@code SpiderApi.getAddress()} 拿到它，自己再拼
+     * {@code + "/proxy?do=xxx"}，所以这里的结尾不能带 /proxy，否则路径会重复。</p>
+     */
+    public static String getBase(boolean local) {
         String host = "127.0.0.1";
         if (!local) {
             try {
@@ -34,6 +44,6 @@ public class Proxy {
             } catch (Throwable ignored) {
             }
         }
-        return "http://" + host + ":" + getPort() + "/proxy";
+        return "http://" + host + ":" + getPort();
     }
 }

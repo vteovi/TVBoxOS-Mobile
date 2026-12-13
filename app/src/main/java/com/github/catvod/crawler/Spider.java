@@ -80,6 +80,17 @@ public abstract class Spider {
         return com.github.catvod.Proxy.getUrl(local);
     }
 
+    /**
+     * 老版 catvod 的宿主注入：jar 覆写它后 {@code invoke-super} 回到这里，
+     * 基类没有这个方法就是 {@code NoSuchMethodError}。空实现即可，
+     * jar 真正需要的是自己覆写里拿到的 {@link SpiderApi}。
+     */
+    public void initApi(SpiderApi api) throws Exception {}
+
+    public boolean initApi(SpiderApi api, String ext) throws Exception {
+        return false;
+    }
+
     public void cancelByTag() {
 
     }
